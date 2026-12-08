@@ -285,49 +285,93 @@ function populateSnapshotWrap(wrap, pageNode, reverseBack = false, darkMode = fa
   }
   const srcCanvas = pageNode?.querySelector('canvas.fb-canvas');
   if (srcCanvas && srcCanvas.width > 0 && srcCanvas.height > 0) {
+    const snapW = Math.max(1, Math.round(pageW || srcCanvas.width));
+    const snapH = Math.max(1, Math.round(pageH || srcCanvas.height));
+    const frameAspect = snapW / snapH;
+    const srcAspect = srcCanvas.width / srcCanvas.height;
+    const isFittedAspect = Math.abs(frameAspect - srcAspect) > 0.008;
+
+    let drawBox = null;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
     const snap = document.createElement('canvas');
     snap.className = 'fh-snap-canvas';
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const maxSnapW = pageW > 0 ? Math.max(240, Math.round(pageW * dpr)) : srcCanvas.width;
-    const maxSnapDim = 1600;
-    const maxSnapArea = 2_000_000;
-    const maxDim = Math.max(srcCanvas.width, srcCanvas.height);
-    const area = srcCanvas.width * srcCanvas.height;
-    const ratio = Math.min(
-      1,
-      maxSnapW / srcCanvas.width,
-      maxSnapDim / maxDim,
-      Math.sqrt(maxSnapArea / Math.max(1, area))
-    );
-    snap.width = Math.max(1, Math.round(srcCanvas.width * ratio));
-    snap.height = Math.max(1, Math.round(srcCanvas.height * ratio));
+
+    if (isFittedAspect) {
+      const targetScale = Math.min(2, dpr);
+      const outW = Math.max(120, Math.round(snapW * targetScale));
+      const outH = Math.max(160, Math.round(snapH * targetScale));
+      snap.width = outW;
+      snap.height = outH;
+      const fitScale = Math.min(outW / srcCanvas.width, outH / srcCanvas.height);
+      const dw = Math.max(1, Math.round(srcCanvas.width * fitScale));
+      const dh = Math.max(1, Math.round(srcCanvas.height * fitScale));
+      const dx = Math.round((outW - dw) / 2);
+      const dy = Math.round((outH - dh) / 2);
+      drawBox = {
+        dx, dy, dw, dh,
+        leftPct: (dx / outW) * 100,
+        topPct: (dy / outH) * 100,
+        widthPct: (dw / outW) * 100,
+        heightPct: (dh / outH) * 100,
+      };
+    } else {
+      const maxSnapW = pageW > 0 ? Math.max(240, Math.round(pageW * dpr)) : srcCanvas.width;
+      const maxSnapDim = 1600;
+      const maxSnapArea = 2_000_000;
+      const maxDim = Math.max(srcCanvas.width, srcCanvas.height);
+      const area = srcCanvas.width * srcCanvas.height;
+      const ratio = Math.min(
+        1,
+        maxSnapW / srcCanvas.width,
+        maxSnapDim / maxDim,
+        Math.sqrt(maxSnapArea / Math.max(1, area))
+      );
+      snap.width = Math.max(1, Math.round(srcCanvas.width * ratio));
+      snap.height = Math.max(1, Math.round(srcCanvas.height * ratio));
+      drawBox = { dx: 0, dy: 0, dw: snap.width, dh: snap.height };
+    }
+
     const snapCtx = snap.getContext('2d', { alpha: false });
     if (snapCtx) {
+      if (isFittedAspect) {
+        snapCtx.fillStyle = '#ffffff';
+        snapCtx.fillRect(0, 0, snap.width, snap.height);
+      }
       if (darkMode) {
         const cachedDark = getCachedDarkCanvas(srcCanvas);
         if (cachedDark) {
-          snapCtx.drawImage(cachedDark, 0, 0, snap.width, snap.height);
+          snapCtx.drawImage(cachedDark, drawBox.dx, drawBox.dy, drawBox.dw, drawBox.dh);
           snap.dataset.darkBaked = '1';
         } else if (canUseCanvasDarkFilter()) {
           snapCtx.filter = 'invert(0.90) hue-rotate(180deg) contrast(0.93) brightness(0.98)';
-          snapCtx.drawImage(srcCanvas, 0, 0, snap.width, snap.height);
+          snapCtx.drawImage(srcCanvas, drawBox.dx, drawBox.dy, drawBox.dw, drawBox.dh);
           snapCtx.filter = 'none';
           snap.dataset.darkBaked = '1';
         } else {
           // On WebKit/WKWebView where CanvasRenderingContext2D.filter is unavailable, skip slow CPU
           // getImageData/putImageData loops during flips and let CSS GPU filter style .fh-snap-canvas.
-          snapCtx.drawImage(srcCanvas, 0, 0, snap.width, snap.height);
+          snapCtx.drawImage(srcCanvas, drawBox.dx, drawBox.dy, drawBox.dw, drawBox.dh);
         }
       } else {
-        snapCtx.drawImage(srcCanvas, 0, 0, snap.width, snap.height);
+        snapCtx.drawImage(srcCanvas, drawBox.dx, drawBox.dy, drawBox.dw, drawBox.dh);
       }
     }
     wrap.appendChild(snap);
     delete wrap.dataset.pendingPageIdx;
     if (!reverseBack) {
+      let overlayHost = wrap;
+      if (isFittedAspect && drawBox) {
+        overlayHost = document.createElement('div');
+        overlayHost.className = 'fb-page-sheet is-fitted';
+        overlayHost.style.left = `${drawBox.leftPct}%`;
+        overlayHost.style.top = `${drawBox.topPct}%`;
+        overlayHost.style.width = `${drawBox.widthPct}%`;
+        overlayHost.style.height = `${drawBox.heightPct}%`;
+        wrap.appendChild(overlayHost);
+      }
       const userHl = pageNode.querySelector('.fb-user-highlights');
       if (userHl && userHl.children.length > 0) {
-        wrap.appendChild(userHl.cloneNode(true));
+        overlayHost.appendChild(userHl.cloneNode(true));
       }
       const marginNotes = pageNode.querySelector('.fb-margin-notes');
       if (marginNotes && marginNotes.children.length > 0) {
@@ -337,7 +381,7 @@ function populateSnapshotWrap(wrap, pageNode, reverseBack = false, darkMode = fa
           p.tabIndex = -1;
           p.classList.remove('is-dragging');
         });
-        wrap.appendChild(clonedNotes);
+        overlayHost.appendChild(clonedNotes);
       }
     }
   } else {
@@ -785,6 +829,7 @@ export class FlipBookEngine {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (e.isPrimary === false) return;
     if (['A', 'BUTTON', 'INPUT'].includes(e.target?.tagName)) return;
+    if (e.target?.closest?.('a, button, input, select, textarea, .annotationLayer .linkAnnotation')) return;
     const bp = this._clientToBook(e.clientX, e.clientY);
     const side = this._hitEdgeSide(bp);
     if (this.settings.disableFlipByClick && !side) return;

@@ -690,15 +690,52 @@
 
     <!-- Recent Books Library Modal -->
     <div id="libraryModal" class="modal-backdrop" hidden>
-      <div class="modal-card">
+      <div class="modal-card library-modal-card" role="dialog" aria-modal="true" aria-labelledby="libraryModalTitle">
         <div class="modal-head">
-          <h2>Book Library</h2>
-          <button id="btnCloseLibrary" class="drawer-close">✕</button>
+          <h2 id="libraryModalTitle">Book Library</h2>
+          <button id="btnCloseLibrary" class="drawer-close" aria-label="Close Library">✕</button>
         </div>
         <div class="modal-actions">
           <button type="button" id="btnModalPickPdf" class="btn-primary">Open PDF File…</button>
         </div>
         <div id="libraryList" class="library-list"></div>
+      </div>
+    </div>
+
+    <!-- Confirmation Dialog for Destructive Actions -->
+    <div id="confirmModal" class="modal-backdrop confirm-modal-backdrop" hidden>
+      <div class="modal-card confirm-modal-card" role="alertdialog" aria-modal="true" aria-labelledby="confirmModalTitle" aria-describedby="confirmModalMessage">
+        <div class="modal-head">
+          <h2 id="confirmModalTitle">Confirm Delete</h2>
+          <button type="button" id="btnConfirmClose" class="drawer-close" aria-label="Cancel">✕</button>
+        </div>
+        <p id="confirmModalMessage" class="confirm-modal-message"></p>
+        <div class="confirm-modal-actions">
+          <button type="button" id="btnConfirmCancel" class="btn-secondary">Cancel</button>
+          <button type="button" id="btnConfirmOk" class="btn-danger-confirm">Delete</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Encrypted PDF Password Modal -->
+    <div id="passwordModal" class="modal-backdrop confirm-modal-backdrop" hidden>
+      <div class="modal-card password-modal-card" role="dialog" aria-modal="true" aria-labelledby="passwordModalTitle">
+        <div class="modal-head">
+          <h2 id="passwordModalTitle">Password Required</h2>
+          <button type="button" id="btnPasswordClose" class="drawer-close" aria-label="Cancel">✕</button>
+        </div>
+        <div id="passwordModalBookTitle" class="password-book-subtitle"></div>
+        <form id="passwordPromptForm" class="password-prompt-form" autocomplete="off">
+          <div class="password-input-wrap">
+            <input id="passwordInput" class="password-input" type="password" placeholder="Enter PDF password…" autocomplete="off" />
+            <button type="button" id="btnTogglePasswordVis" class="password-eye-btn" title="Show or hide password" aria-label="Show password" aria-pressed="false">Show</button>
+          </div>
+          <div id="passwordError" class="password-error-msg" hidden></div>
+          <div class="confirm-modal-actions">
+            <button type="button" id="btnPasswordCancel" class="btn-secondary">Cancel</button>
+            <button type="submit" id="btnPasswordSubmit" class="btn-primary">Unlock PDF</button>
+          </div>
+        </form>
       </div>
     </div>
 
@@ -864,7 +901,10 @@
       </div>
     </footer>
 
-    <div id="appToast" class="app-toast" hidden role="status" aria-live="polite"></div>
+    <div id="appToast" class="app-toast" hidden role="status" aria-live="polite">
+      <span id="appToastText" class="app-toast-text"></span>
+      <button type="button" id="appToastAction" class="toast-action-btn" hidden>Undo</button>
+    </div>
     <input id="fileInputHidden" class="sr-only" type="file" accept="application/pdf,.pdf" tabindex="-1" aria-hidden="true" />
   </div>
 

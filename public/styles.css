@@ -50,6 +50,8 @@
   --paper-warmth: 0;
   --paper-grain-opacity: 0.42;
   --paper-grain-size: 160px;
+  --sel-bg: #f0d866;
+  --sel-fg: #000000;
 }
 
 body.theme-charcoal { --bg-stage: #4c4c4c; }
@@ -72,6 +74,11 @@ html, body {
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
   -webkit-font-smoothing: antialiased;
   user-select: none;
+}
+
+::selection {
+  background: var(--sel-bg, #f0d866);
+  color: var(--sel-fg, #000000);
 }
 
 .app-root {
@@ -164,6 +171,8 @@ body.header-hidden .top-bar-right {
   border-radius: 50%;
   justify-content: center;
   background: linear-gradient(145deg, #161820 0%, #090b0f 100%);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   color: #ffffff;
   box-shadow: var(--btn-shadow);
 }
@@ -810,6 +819,18 @@ body.is-flip-dragging .fb-page .textLayer {
   -webkit-user-select: none;
 }
 
+.fb-page-sheet {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+}
+
+.fb-page-sheet.is-fitted {
+  position: absolute;
+}
+
 .fb-page canvas.fb-canvas,
 .fb-page canvas.fb-thumb-preview {
   position: absolute;
@@ -861,6 +882,51 @@ body.is-flip-dragging .fb-page .textLayer {
   -webkit-user-select: none;
 }
 
+/* PDF.js AnnotationLayer (Clickable internal jumps & external links) */
+.fb-page .annotationLayer {
+  position: absolute;
+  inset: 0;
+  width: 100% !important;
+  height: 100% !important;
+  z-index: 5;
+  pointer-events: none;
+  transform-origin: 0 0;
+}
+
+.fb-page .annotationLayer section {
+  position: absolute;
+  text-align: initial;
+  pointer-events: auto;
+  box-sizing: border-box;
+  transform-origin: 0 0;
+}
+
+.fb-page .textLayer.selecting ~ .annotationLayer section,
+body.is-selecting-text .fb-page .annotationLayer section {
+  pointer-events: none;
+}
+
+.fb-page .annotationLayer :is(.linkAnnotation, .buttonWidgetAnnotation.pushButton) > a {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  font-size: 1em;
+  cursor: pointer;
+  border-radius: 3px;
+  transition: background-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.fb-page .annotationLayer :is(.linkAnnotation, .buttonWidgetAnnotation.pushButton):not(.hasBorder) > a:hover {
+  background-color: rgba(98, 110, 240, 0.18);
+  box-shadow: 0 0 0 1px rgba(98, 110, 240, 0.42);
+}
+
+body.read-dark .fb-page .annotationLayer :is(.linkAnnotation, .buttonWidgetAnnotation.pushButton):not(.hasBorder) > a:hover {
+  background-color: rgba(147, 168, 255, 0.24);
+  box-shadow: 0 0 0 1px rgba(147, 168, 255, 0.52);
+}
+
 body.is-selecting-text .fb-page .textLayer:not(.selecting-origin) {
   user-select: none;
   -webkit-user-select: none;
@@ -870,8 +936,24 @@ body.is-selecting-text .side-nav {
   pointer-events: none;
 }
 
-.fb-page .textLayer ::selection {
-  background: rgba(0, 122, 255, 0.28);
+.fb-page .textLayer::selection,
+.fb-page .textLayer ::selection,
+.fb-page .textLayer br::selection {
+  background: transparent;
+  color: transparent;
+}
+
+.fb-selection-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.fb-selection-layer .fb-sel-canvas {
+  position: absolute;
+  display: block;
+  pointer-events: none;
 }
 
 .fb-user-highlights {
@@ -2219,8 +2301,24 @@ body:not(.footer-hidden):has(#thumbnailsStrip:not([hidden])) .auto-playback-hud 
   overflow-y: auto;
 }
 
+.library-modal-card {
+  width: min(560px, 94vw);
+}
+
+.library-modal-card .library-list {
+  max-height: min(52vh, 420px);
+}
+
+.recent-row-wrap {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
 .recent-row {
   display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -2241,6 +2339,24 @@ body:not(.footer-hidden):has(#thumbnailsStrip:not([hidden])) .auto-playback-hud 
   transform: translateY(-1px);
 }
 
+.recent-row.is-missing {
+  background: #171a24;
+  box-shadow: var(--neu-inset);
+  color: #aeb6cd;
+}
+
+.recent-row.is-missing:hover {
+  background: linear-gradient(145deg, #252838, #1b1e2b);
+  color: #e6e9f2;
+}
+
+.recent-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
 .recent-title {
   font-size: 13px;
   font-weight: 500;
@@ -2249,10 +2365,202 @@ body:not(.footer-hidden):has(#thumbnailsStrip:not([hidden])) .auto-playback-hud 
   white-space: nowrap;
 }
 
+.recent-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-meta-col {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .recent-meta {
   font-size: 11.5px;
   color: var(--text-muted);
   flex-shrink: 0;
+}
+
+.recent-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #13161f;
+  box-shadow: var(--neu-inset);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #b4bfff;
+  white-space: nowrap;
+}
+
+.recent-badge.is-missing {
+  color: #ffb8c0;
+}
+
+.recent-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.recent-action-btn {
+  height: 100%;
+  min-height: 36px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 12px;
+  background: var(--neu-pill-surface);
+  box-shadow: var(--neu-pill-shadow);
+  color: #d6dce9;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, transform 0.12s ease;
+}
+
+.recent-action-btn:hover {
+  background: var(--neu-accent-grad);
+  color: #ffffff;
+}
+
+.recent-remove-btn {
+  width: 34px;
+  min-width: 34px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #9aa3b2;
+}
+
+.recent-remove-btn:hover {
+  background: linear-gradient(145deg, #e25161, #b73041);
+  color: #ffffff;
+}
+
+.confirm-modal-backdrop {
+  z-index: 95;
+}
+
+.confirm-modal-card {
+  width: min(420px, 92vw);
+  gap: 14px;
+}
+
+.confirm-modal-message {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: #141720;
+  box-shadow: var(--neu-inset);
+  color: #dce2f0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.confirm-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.btn-danger-confirm {
+  padding: 10px 18px;
+  border-radius: 999px;
+  border: none;
+  background: linear-gradient(145deg, #e25161 0%, #b73041 100%);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow:
+    -2px -2px 6px rgba(255, 255, 255, 0.12),
+    4px 6px 14px rgba(0, 0, 0, 0.52);
+  cursor: pointer;
+  transition: filter 0.14s ease, transform 0.12s ease;
+}
+
+.btn-danger-confirm:hover {
+  filter: brightness(1.08);
+}
+
+.btn-danger-confirm:active {
+  transform: scale(0.96);
+}
+
+.password-modal-card {
+  width: min(420px, 92vw);
+  gap: 12px;
+}
+
+.password-book-subtitle {
+  font-size: 12.5px;
+  color: #aeb6cd;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.password-prompt-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.password-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 14px;
+  border-radius: 14px;
+  background: #141720;
+  box-shadow: var(--neu-inset);
+}
+
+.password-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: #f3f5f8;
+  font-size: 13.5px;
+  line-height: 1.4;
+}
+
+.password-eye-btn {
+  padding: 5px 10px;
+  border: none;
+  border-radius: 999px;
+  background: var(--neu-pill-surface);
+  box-shadow: var(--neu-pill-shadow);
+  color: #cfd3dc;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.password-eye-btn:hover {
+  color: #ffffff;
+  background: var(--neu-accent-grad);
+}
+
+.password-error-msg {
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: linear-gradient(145deg, #3c1f27 0%, #26141a 100%);
+  color: #ffb8c0;
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 .modal-backdrop {
@@ -3079,6 +3387,27 @@ body.has-paper-grain:not(.read-dark) .fh-snap-canvas {
 }
 
 /* Dark Mode Reading (Inverts PDF paper while preserving hues & legible highlights) */
+html.theme-wave-active #btnDarkRead,
+html.theme-wave-active .app-root,
+html.theme-wave-active .book-stack,
+html.theme-wave-active .scs-layer {
+  transition: none !important;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 9999;
+}
+
 body.read-dark .fb-page,
 body.read-dark .fb-page-inner,
 body.read-dark .fh-slot,
@@ -3117,8 +3446,11 @@ body.read-dark .fb-page-num-placeholder {
   color: #5a5d66;
 }
 
-body.read-dark .fb-page .textLayer ::selection {
-  background: rgba(138, 180, 248, 0.36);
+body.read-dark .fb-page .textLayer::selection,
+body.read-dark .fb-page .textLayer ::selection,
+body.read-dark .fb-page .textLayer br::selection {
+  background: transparent;
+  color: transparent;
 }
 
 body.read-dark .fb-user-highlights,
@@ -5302,8 +5634,8 @@ body.read-dark .ref-pin-canvas {
   left: 50%;
   transform: translateX(-50%);
   z-index: 98;
-  max-width: min(520px, calc(100vw - 32px));
-  padding: 9px 16px;
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 8px 14px;
   border-radius: 999px;
   background: var(--neu-surface-solid);
   color: #f3f5f8;
@@ -5311,11 +5643,82 @@ body.read-dark .ref-pin-canvas {
   font-weight: 500;
   line-height: 1.35;
   text-align: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
   box-shadow: var(--card-shadow);
   pointer-events: auto;
+}
+
+.app-toast-text {
+  min-width: 0;
+}
+
+.toast-action-btn {
+  padding: 4px 11px;
+  border: none;
+  border-radius: 999px;
+  background: var(--neu-accent-grad);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  box-shadow: var(--neu-active-shadow);
+  transition: filter 0.14s ease, transform 0.12s ease;
+}
+
+.toast-action-btn:hover {
+  filter: brightness(1.1);
+}
+
+.toast-action-btn:active {
+  transform: scale(0.95);
 }
 
 .app-toast.is-error {
   background: linear-gradient(145deg, #3c1f27 0%, #26141a 100%);
   color: #ffd0d6;
+}
+
+/* Keyboard focus accessibility (:focus-visible keeps mouse clicks visually clean) */
+:is(button, [role="button"], a[href], input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid rgba(138, 148, 255, 0.96);
+  outline-offset: 2px;
+}
+
+.top-chip:focus-visible,
+.icon-chip:focus-visible,
+.bar-btn:focus-visible,
+.bar-btn.active:focus-visible,
+.page-input:focus-visible,
+.page-scrubber:focus-visible,
+.hud-range:focus-visible,
+.auto-range:focus-visible,
+.sticky-tab:focus-visible,
+.fb-margin-note-pin:focus-visible {
+  outline: 2px solid rgba(138, 148, 255, 0.96);
+  outline-offset: 2px;
+}
+
+.search-form input:focus-visible,
+.hl-page-select:focus-visible,
+.sticky-label-input:focus-visible,
+.ambient-sound-select:focus-visible,
+.margin-note-textarea:focus-visible,
+.menu-item:focus-visible {
+  outline: 2px solid rgba(138, 148, 255, 0.96);
+  outline-offset: 1px;
+}
+
+.password-input:focus-visible,
+.auto-num-input:focus-visible {
+  outline: none;
+}
+
+.password-input-wrap:has(.password-input:focus-visible),
+.auto-num-wrap:has(.auto-num-input:focus-visible) {
+  outline: 2px solid rgba(138, 148, 255, 0.96);
+  outline-offset: 2px;
 }

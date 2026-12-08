@@ -491,25 +491,604 @@ final class FlipBookWebView: WKWebView {
     }
 }
 
-final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
-    private var window: NSWindow!
-    private var webView: FlipBookWebView!
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(target: WKScriptMessageHandler) {
+        self.target = target
+        super.init()
+    }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+final class FlipBookWindowController: NSObject, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+    unowned let owner: FlipBookAppDelegate
+    let window: NSWindow
+    let webView: FlipBookWebView
+    var isWebLoaded = false
+    var currentBookId: String?
+    var currentRequestedUrl: String?
+    private var recentCrashTimestamps: [TimeInterval] = []
+    private var translateBridgeObj: AnyObject?
+    private var didDetachHandler = false
+
+    init(owner: FlipBookAppDelegate, frame: NSRect, autosaveName: NSWindow.FrameAutosaveName? = nil) {
+        self.owner = owner
+
+        self.window = NSWindow(
+            contentRect: frame,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        self.window.isReleasedWhenClosed = false
+        self.window.title = "FlipBook Reader"
+        self.window.titleVisibility = .hidden
+        self.window.titlebarAppearsTransparent = true
+        self.window.appearance = NSAppearance(named: .darkAqua)
+        self.window.backgroundColor = NSColor(calibratedRed: 76/255.0, green: 76/255.0, blue: 76/255.0, alpha: 1.0)
+        self.window.minSize = NSSize(width: 680, height: 480)
+        self.window.collectionBehavior = [.fullScreenPrimary]
+        if let autosaveName {
+            self.window.setFrameAutosaveName(autosaveName)
+        }
+
+        let config = WKWebViewConfiguration()
+        let contentController = WKUserContentController()
+        config.userContentController = contentController
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+
+        self.webView = FlipBookWebView(frame: frame, configuration: config)
+        self.webView.setValue(false, forKey: "drawsBackground")
+        self.webView.allowsBackForwardNavigationGestures = false
+
+        super.init()
+
+        contentController.add(WeakScriptMessageHandler(target: self), name: "flipbook")
+        self.webView.navigationDelegate = self
+        self.webView.uiDelegate = self
+        self.webView.onDropPdfURLs = { [weak self] urls in
+            guard let self else { return }
+            self.owner.handleDroppedPdfURLs(urls, targetWindow: self)
+        }
+
+        self.window.contentView = self.webView
+        self.window.delegate = self
+    }
+
+    deinit {
+        detachScriptHandler()
+    }
+
+    func detachScriptHandler() {
+        guard !didDetachHandler else { return }
+        didDetachHandler = true
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "flipbook")
+    }
+
+    func updateUrlTracking(_ urlStr: String) {
+        currentRequestedUrl = urlStr
+        if let comps = URLComponents(string: urlStr),
+           let bookItem = comps.queryItems?.first(where: { $0.name == "book" }),
+           let val = bookItem.value, !val.isEmpty {
+            currentBookId = val
+        } else if let comps = URLComponents(string: urlStr),
+                  comps.queryItems?.contains(where: { $0.name == "library" && $0.value == "1" }) == true {
+            currentBookId = nil
+        }
+    }
+
+    func loadUrl(_ urlStr: String) {
+        guard let url = URL(string: urlStr) else { return }
+        updateUrlTracking(urlStr)
+        webView.load(URLRequest(url: url))
+    }
+
+    func reloadForServerPort(_ port: Int) {
+        guard port > 0 else { return }
+        isWebLoaded = false
+        if let id = currentBookId, !id.isEmpty,
+           let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            loadUrl("http://127.0.0.1:\(port)/?book=\(encoded)")
+        } else if let prev = currentRequestedUrl,
+                  var comps = URLComponents(string: prev) {
+            comps.port = port
+            if let rebuilt = comps.url?.absoluteString {
+                loadUrl(rebuilt)
+                return
+            }
+            loadUrl("http://127.0.0.1:\(port)/")
+        } else {
+            loadUrl("http://127.0.0.1:\(port)/")
+        }
+    }
+
+    func syncWindowChromeState(isFullScreen: Bool? = nil) {
+        guard isWebLoaded else { return }
+        let full = isFullScreen ?? window.styleMask.contains(.fullScreen)
+        webView.evaluateJavaScript(
+            "document.documentElement.classList.add('mac-native-window'); document.documentElement.classList.toggle('mac-fullscreen', \(full ? "true" : "false"));",
+            completionHandler: nil
+        )
+    }
+
+    func flushStateAsync(completion: @escaping () -> Void) {
+        guard isWebLoaded else {
+            completion()
+            return
+        }
+        var done = false
+        let finish: () -> Void = {
+            DispatchQueue.main.async {
+                guard !done else { return }
+                done = true
+                completion()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            finish()
+        }
+        webView.callAsyncJavaScript(
+            "return await (window.__flipbookFlushOnQuit ? window.__flipbookFlushOnQuit() : false);",
+            arguments: [:],
+            in: nil,
+            in: .page
+        ) { _ in
+            finish()
+        }
+    }
+
+    func presentAlertSheet(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        if window.attachedSheet == nil {
+            alert.beginSheetModal(for: window, completionHandler: nil)
+        } else {
+            alert.runModal()
+        }
+    }
+
+    func resolveNativeJsCallback(_ callbackId: String?, ok: Bool) {
+        guard let id = callbackId, !id.isEmpty else { return }
+        let safeId = id
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript(
+                "window.__flipbookResolveNative && window.__flipbookResolveNative('\(safeId)', \(ok ? "true" : "false"));",
+                completionHandler: nil
+            )
+        }
+    }
+
+    // MARK: - WKNavigationDelegate
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isWebLoaded = true
+        if let urlStr = webView.url?.absoluteString,
+           let url = webView.url,
+           owner.isLocalServerURL(url) {
+            updateUrlTracking(urlStr)
+        }
+        syncWindowChromeState()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if (error as NSError).code == NSURLErrorCancelled { return }
+        presentAlertSheet(title: "Navigation Error", message: error.localizedDescription)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if (error as NSError).code == NSURLErrorCancelled { return }
+        presentAlertSheet(title: "Failed to Load Reader", message: error.localizedDescription)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        isWebLoaded = false
+        let port = owner.currentServerPort
+        guard port > 0 else { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        recentCrashTimestamps = recentCrashTimestamps.filter { (now - $0) < 15.0 }
+        recentCrashTimestamps.append(now)
+
+        let targetUrl: String
+        if let activeUrl = webView.url, owner.isLocalServerURL(activeUrl) {
+            targetUrl = activeUrl.absoluteString
+        } else if let prev = currentRequestedUrl {
+            targetUrl = prev
+        } else {
+            targetUrl = "http://127.0.0.1:\(port)/"
+        }
+
+        if recentCrashTimestamps.count >= 3 {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Page Renderer Restarted Repeatedly"
+            alert.informativeText = "This PDF may be too complex for the current renderer memory budget. Would you like to return to the Library or retry loading?"
+            alert.addButton(withTitle: "Open Library")
+            alert.addButton(withTitle: "Reload Page")
+            alert.addButton(withTitle: "Cancel")
+            let handleChoice: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+                guard let self else { return }
+                self.recentCrashTimestamps.removeAll()
+                if resp == .alertFirstButtonReturn {
+                    self.loadUrl("http://127.0.0.1:\(port)/?library=1")
+                } else if resp == .alertSecondButtonReturn {
+                    self.loadUrl(targetUrl)
+                }
+            }
+            if window.attachedSheet == nil {
+                alert.beginSheetModal(for: window, completionHandler: handleChoice)
+            } else {
+                handleChoice(alert.runModal())
+            }
+            return
+        }
+
+        loadUrl(targetUrl)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        if owner.isLocalServerURL(url) {
+            decisionHandler(.allow)
+            return
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if !isMainFrame && (scheme == "about" || scheme == "blob" || scheme == "data") {
+            decisionHandler(.allow)
+            return
+        }
+        if url.isFileURL {
+            let resolved = url.resolvingSymlinksInPath()
+            if resolved.pathExtension.lowercased() == "pdf" {
+                owner.openLocalPdfPath(resolved.path, targetWindow: self)
+            }
+            decisionHandler(.cancel)
+            return
+        }
+        if scheme == "http" || scheme == "https" || scheme == "mailto" {
+            NSWorkspace.shared.open(url)
+        }
+        decisionHandler(.cancel)
+    }
+
+    // MARK: - WKUIDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        runOpenPanelWith parameters: WKOpenPanelParameters,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping ([URL]?) -> Void
+    ) {
+        let panel = NSOpenPanel()
+        panel.title = "Open PDF Book"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.allowedContentTypes = [.pdf]
+
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { resp in
+            completionHandler(resp == .OK ? panel.urls : nil)
+        }
+        if window.attachedSheet == nil {
+            panel.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            handleResponse(panel.runModal())
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = "FlipBook Reader"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        if window.attachedSheet == nil {
+            alert.beginSheetModal(for: window) { _ in completionHandler() }
+        } else {
+            alert.runModal()
+            completionHandler()
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = "FlipBook Reader"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        if window.attachedSheet == nil {
+            alert.beginSheetModal(for: window) { resp in
+                completionHandler(resp == .alertFirstButtonReturn)
+            }
+        } else {
+            completionHandler(alert.runModal() == .alertFirstButtonReturn)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = "FlipBook Reader"
+        alert.informativeText = prompt
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        input.stringValue = defaultText ?? ""
+        alert.accessoryView = input
+        let finish: (NSApplication.ModalResponse) -> Void = { resp in
+            completionHandler(resp == .alertFirstButtonReturn ? input.stringValue : nil)
+        }
+        if window.attachedSheet == nil {
+            alert.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            finish(alert.runModal())
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            if owner.isLocalServerURL(url) {
+                webView.load(navigationAction.request)
+            } else {
+                let scheme = url.scheme?.lowercased() ?? ""
+                if scheme == "http" || scheme == "https" || scheme == "mailto" {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+        return nil
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        owner.windowControllerDidBecomeKey(self)
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        syncWindowChromeState(isFullScreen: true)
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        syncWindowChromeState(isFullScreen: true)
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        syncWindowChromeState(isFullScreen: false)
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        syncWindowChromeState(isFullScreen: false)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        owner.windowControllerWillClose(self)
+    }
+
+    // MARK: - WKScriptMessageHandler
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let dict = message.body as? [String: Any],
+              let action = dict["action"] as? String else { return }
+        let callbackId = dict["callbackId"] as? String
+        if action == "pickFile" {
+            let relinkFromId = dict["relinkFromId"] as? String
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.owner.openFileDialog(relinkFromId: relinkFromId, in: self)
+            }
+        } else if action == "toggleFullscreen" {
+            DispatchQueue.main.async { [weak self] in
+                self?.window.toggleFullScreen(nil)
+            }
+        } else if action == "playSound" {
+            let preset = (dict["preset"] as? String) ?? "uppbeat-book"
+            let volume = (dict["volume"] as? NSNumber)?.floatValue ?? 0.84
+            owner.soundEngine?.play(presetId: preset, volume: volume)
+        } else if action == "prepareSound" {
+            let preset = dict["preset"] as? String
+            owner.soundEngine?.prepare(presetId: preset)
+        } else if action == "setAmbient" {
+            let preset = (dict["preset"] as? String) ?? "off"
+            let volume = (dict["volume"] as? NSNumber)?.floatValue ?? 30.0
+            owner.ambientEngine?.setAmbient(preset: preset, volume: volume)
+        } else if action == "setAmbientVolume" {
+            let volume = (dict["volume"] as? NSNumber)?.floatValue ?? 30.0
+            owner.ambientEngine?.setVolume(volume)
+        } else if action == "copyPng" {
+            let raw = (dict["dataUrl"] as? String) ?? ""
+            let b64 = raw.components(separatedBy: ",").last ?? raw
+            guard let pngData = Data(base64Encoded: b64) else {
+                resolveNativeJsCallback(callbackId, ok: false)
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                var ok = pb.setData(pngData, forType: .png)
+                if !ok, let img = NSImage(data: pngData) {
+                    ok = pb.writeObjects([img])
+                }
+                self?.resolveNativeJsCallback(callbackId, ok: ok)
+            }
+        } else if action == "copyText" {
+            let text = (dict["text"] as? String) ?? ""
+            DispatchQueue.main.async { [weak self] in
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                let ok = pb.setString(text, forType: .string)
+                self?.resolveNativeJsCallback(callbackId, ok: ok)
+            }
+        } else if action == "lookUp" {
+            let text = ((dict["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            let x = (dict["x"] as? NSNumber)?.doubleValue ?? Double(webView.bounds.midX)
+            let y = (dict["y"] as? NSNumber)?.doubleValue ?? Double(webView.bounds.midY)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let clipped = String(text.prefix(120))
+                let pt = NSPoint(
+                    x: max(12, min(CGFloat(x), max(12, self.webView.bounds.width - 12))),
+                    y: max(12, min(CGFloat(y), max(12, self.webView.bounds.height - 12)))
+                )
+                self.webView.showDefinition(for: NSAttributedString(string: clipped), at: pt)
+            }
+        } else if action == "translate" {
+            let text = ((dict["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            let x = (dict["x"] as? NSNumber)?.doubleValue ?? Double(webView.bounds.midX)
+            let y = (dict["y"] as? NSNumber)?.doubleValue ?? Double(webView.bounds.midY)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let clipped = String(text.prefix(1500))
+                if #available(macOS 15.0, *) {
+                    let bridge: NativeTranslateBridge
+                    if let existing = self.translateBridgeObj as? NativeTranslateBridge {
+                        bridge = existing
+                    } else {
+                        bridge = NativeTranslateBridge()
+                        self.translateBridgeObj = bridge
+                    }
+                    bridge.present(text: clipped, at: NSPoint(x: x, y: y), in: self.webView)
+                } else {
+                    var comps = URLComponents(string: "https://translate.google.com/")!
+                    comps.queryItems = [
+                        URLQueryItem(name: "sl", value: "auto"),
+                        URLQueryItem(name: "tl", value: "en"),
+                        URLQueryItem(name: "text", value: clipped),
+                    ]
+                    if let url = comps.url {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
+        } else if action == "saveFile" {
+            let filename = (dict["filename"] as? String) ?? "export.bin"
+            let ext = (dict["ext"] as? String) ?? ""
+            var fileData: Data?
+            if let b64 = dict["dataBase64"] as? String {
+                let clean = b64.components(separatedBy: ",").last ?? b64
+                fileData = Data(base64Encoded: clean)
+            } else if let txt = dict["text"] as? String {
+                fileData = txt.data(using: .utf8)
+            }
+            guard let dataToWrite = fileData else {
+                resolveNativeJsCallback(callbackId, ok: false)
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.saveFileWithPanel(filename: filename, data: dataToWrite, ext: ext, callbackId: callbackId)
+            }
+        }
+    }
+
+    private func saveFileWithPanel(filename: String, data: Data, ext: String, callbackId: String?) {
+        let panel = NSSavePanel()
+        panel.title = ext == "png" ? "Save Snip PNG" : "Save File"
+        panel.nameFieldStringValue = filename.replacingOccurrences(of: "/", with: "-")
+        panel.canCreateDirectories = true
+        if !ext.isEmpty, let ut = UTType(filenameExtension: ext) {
+            panel.allowedContentTypes = [ut]
+        }
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+            guard resp == .OK, let dest = panel.url else {
+                self?.resolveNativeJsCallback(callbackId, ok: false)
+                return
+            }
+            do {
+                try data.write(to: dest, options: .atomic)
+                self?.resolveNativeJsCallback(callbackId, ok: true)
+            } catch {
+                self?.resolveNativeJsCallback(callbackId, ok: false)
+            }
+        }
+        if window.attachedSheet == nil {
+            panel.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            handleResponse(panel.runModal())
+        }
+    }
+}
+
+final class FlipBookAppDelegate: NSObject, NSApplicationDelegate {
+    private var windowControllers: [FlipBookWindowController] = []
+    private weak var activeWindowController: FlipBookWindowController?
+    private var closingFlushControllers: [FlipBookWindowController] = []
     private var serverProcess: Process?
     private var serverStdinWriteHandle: FileHandle?
     private var serverOutputHandle: FileHandle?
     private let serverPipeQueue = DispatchQueue(label: "dev.openfrontierlabs.flipbook.serverpipe")
     private var serverPort: Int = 0
     private var pendingFilePaths: [String] = []
-    private var isWebLoaded = false
     private var isTerminating = false
+    private var hasCompletedQuitFlush = false
     private var didReportServerReady = false
+    private var hasStartedServerOnce = false
     private var didShowStartupError = false
+    private var isShowingServerDisconnectAlert = false
+    private var serverRestartTimestamps: [TimeInterval] = []
+    private var isRestartScheduled = false
     private var appActivity: NSObjectProtocol?
-    private var soundEngine: NativeFlipSoundEngine?
-    private var ambientEngine: NativeAmbientSoundEngine?
-    private var translateBridgeObj: AnyObject?
+    private(set) var soundEngine: NativeFlipSoundEngine?
+    private(set) var ambientEngine: NativeAmbientSoundEngine?
 
-    private let devRoot = ProcessInfo.processInfo.environment["DEVELOPER_ROOT"] ?? "/Users/openfrontierlabs/Developer"
+    private let devRoot: String = FlipBookAppDelegate.resolveDeveloperRoot()
+
+    var currentServerPort: Int { serverPort }
+
+    private static func resolveDeveloperRoot() -> String {
+        let fm = FileManager.default
+        if let envRoot = ProcessInfo.processInfo.environment["DEVELOPER_ROOT"], !envRoot.isEmpty {
+            let candidate = URL(fileURLWithPath: envRoot, isDirectory: true).standardizedFileURL.path
+            if fm.fileExists(atPath: "\(candidate)/opt/flipbook-reader/server.mjs") {
+                return candidate
+            }
+        }
+        // When launched via Finder/LaunchServices, derive root from <DEV_ROOT>/apps/FlipBook Reader.app
+        let bundleParent = Bundle.main.bundleURL
+            .resolvingSymlinksInPath()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .standardizedFileURL.path
+        if fm.fileExists(atPath: "\(bundleParent)/opt/flipbook-reader/server.mjs") {
+            return bundleParent
+        }
+        return "/Users/openfrontierlabs/Developer"
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Keep timers & audio responsive even after idle reading intervals (prevent macOS App Nap suspension).
@@ -522,7 +1101,7 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         )
         ambientEngine = NativeAmbientSoundEngine()
         setupMainMenu()
-        setupWindow()
+        _ = createWindowController(loadUrlString: nil, activate: true)
         collectCliFiles()
         startBackendServer()
     }
@@ -531,8 +1110,61 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         return true
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            if let existing = windowControllers.first {
+                existing.window.makeKeyAndOrderFront(nil)
+            } else {
+                let url = serverPort > 0 ? "http://127.0.0.1:\(serverPort)/" : nil
+                _ = createWindowController(loadUrlString: url, activate: true)
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        return true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let loaded = (windowControllers + closingFlushControllers).filter { $0.isWebLoaded }
+        guard !hasCompletedQuitFlush,
+              let proc = serverProcess, proc.isRunning,
+              !loaded.isEmpty else {
+            return .terminateNow
+        }
+
+        var replied = false
+        let finishQuit: () -> Void = { [weak self] in
+            DispatchQueue.main.async {
+                guard !replied else { return }
+                replied = true
+                self?.hasCompletedQuitFlush = true
+                self?.closingFlushControllers.removeAll()
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+            finishQuit()
+        }
+
+        let group = DispatchGroup()
+        for wc in loaded {
+            group.enter()
+            wc.flushStateAsync {
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            finishQuit()
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
+        for wc in windowControllers + closingFlushControllers {
+            wc.detachScriptHandler()
+        }
+        closingFlushControllers.removeAll()
         serverOutputHandle?.readabilityHandler = nil
         serverOutputHandle = nil
         try? serverStdinWriteHandle?.close()
@@ -540,7 +1172,6 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         if let proc = serverProcess, proc.isRunning {
             proc.terminate()
         }
-        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "flipbook")
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -556,10 +1187,23 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             return resolved.path
         }
         guard !pdfPaths.isEmpty else { return }
-        for p in pdfPaths {
-            openLocalPdfPath(p)
+
+        if serverPort == 0 {
+            for p in pdfPaths where !pendingFilePaths.contains(p) {
+                pendingFilePaths.append(p)
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            return
         }
-        window?.makeKeyAndOrderFront(nil)
+
+        for p in pdfPaths {
+            if let blankWin = windowControllers.first(where: { ($0.currentBookId ?? "").isEmpty }) {
+                openLocalPdfPath(p, targetWindow: blankWin)
+                blankWin.window.makeKeyAndOrderFront(nil)
+            } else {
+                openLocalPdfPath(p, openInNewWindow: !windowControllers.isEmpty)
+            }
+        }
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -570,61 +1214,89 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir),
                !isDir.boolValue,
-               resolved.pathExtension.lowercased() == "pdf" {
+               resolved.pathExtension.lowercased() == "pdf",
+               !pendingFilePaths.contains(resolved.path) {
                 pendingFilePaths.append(resolved.path)
             }
         }
     }
 
-    private func setupWindow() {
+    private func preferredWindowController() -> FlipBookWindowController? {
+        if let keyWin = NSApp.keyWindow,
+           let match = windowControllers.first(where: { $0.window === keyWin }) {
+            return match
+        }
+        if let active = activeWindowController,
+           windowControllers.contains(where: { $0 === active }) {
+            return active
+        }
+        return windowControllers.first
+    }
+
+    @discardableResult
+    private func createWindowController(loadUrlString: String?, activate: Bool = true) -> FlipBookWindowController {
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let width = min(1360, screenFrame.width * 0.9)
         let height = min(880, screenFrame.height * 0.9)
-        let rect = NSRect(
+        let isPrimary = windowControllers.isEmpty
+        var rect = NSRect(
             x: screenFrame.midX - width / 2,
             y: screenFrame.midY - height / 2,
             width: width,
             height: height
         )
-
-        window = NSWindow(
-            contentRect: rect,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "FlipBook Reader"
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.appearance = NSAppearance(named: .darkAqua)
-        window.backgroundColor = NSColor(calibratedRed: 76/255.0, green: 76/255.0, blue: 76/255.0, alpha: 1.0)
-        window.minSize = NSSize(width: 680, height: 480)
-        window.collectionBehavior = [.fullScreenPrimary]
-
-        let config = WKWebViewConfiguration()
-        let contentController = WKUserContentController()
-        contentController.add(self, name: "flipbook")
-        config.userContentController = contentController
-        config.mediaTypesRequiringUserActionForPlayback = []
-        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
-
-        webView = FlipBookWebView(frame: rect, configuration: config)
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        webView.setValue(false, forKey: "drawsBackground")
-        webView.allowsBackForwardNavigationGestures = false
-        webView.onDropPdfURLs = { [weak self] urls in
-            guard let self else { return }
-            for url in urls {
-                self.openLocalPdfPath(url.path)
-            }
-            self.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+        if let ref = preferredWindowController()?.window.frame, !isPrimary {
+            let w = min(ref.width, screenFrame.width)
+            let h = min(ref.height, screenFrame.height)
+            let nextX = min(screenFrame.maxX - w, max(screenFrame.minX, ref.origin.x + 28))
+            let nextY = max(screenFrame.minY, min(screenFrame.maxY - h, ref.origin.y - 28))
+            rect = NSRect(x: nextX, y: nextY, width: w, height: h)
         }
 
-        window.contentView = webView
-        window.delegate = self
-        window.makeKeyAndOrderFront(nil)
+        let wc = FlipBookWindowController(
+            owner: self,
+            frame: rect,
+            autosaveName: isPrimary ? "FlipBookMainWindow" : nil
+        )
+        windowControllers.append(wc)
+        activeWindowController = wc
+        if let urlStr = loadUrlString {
+            wc.loadUrl(urlStr)
+        }
+        wc.window.makeKeyAndOrderFront(nil)
+        if activate {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        return wc
+    }
+
+    func windowControllerDidBecomeKey(_ controller: FlipBookWindowController) {
+        activeWindowController = controller
+    }
+
+    func windowControllerWillClose(_ controller: FlipBookWindowController) {
+        let isLastWindow = windowControllers.count <= 1
+        windowControllers.removeAll { $0 === controller }
+        if activeWindowController === controller {
+            activeWindowController = windowControllers.first
+        }
+        if isLastWindow && controller.isWebLoaded {
+            // Retain briefly until applicationShouldTerminate flushes state synchronously.
+            closingFlushControllers.append(controller)
+        } else {
+            controller.flushStateAsync { [weak controller] in
+                controller?.detachScriptHandler()
+            }
+        }
+    }
+
+    func handleDroppedPdfURLs(_ urls: [URL], targetWindow: FlipBookWindowController) {
+        guard let first = urls.first else { return }
+        openLocalPdfPath(first.path, targetWindow: targetWindow)
+        for extra in urls.dropFirst() {
+            openLocalPdfPath(extra.path, openInNewWindow: true)
+        }
+        targetWindow.window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -649,9 +1321,16 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         mainMenu.addItem(fileMenuItem)
         let fileMenu = NSMenu(title: "File")
         fileMenuItem.submenu = fileMenu
-        let openItem = NSMenuItem(title: "Open PDF…", action: #selector(openFileDialog), keyEquivalent: "o")
+        let newWindowItem = NSMenuItem(title: "New Window", action: #selector(newReaderWindow), keyEquivalent: "n")
+        newWindowItem.target = self
+        fileMenu.addItem(newWindowItem)
+        let openItem = NSMenuItem(title: "Open PDF…", action: #selector(openFileDialogFromMenu), keyEquivalent: "o")
         openItem.target = self
         fileMenu.addItem(openItem)
+        let openNewWinItem = NSMenuItem(title: "Open PDF in New Window…", action: #selector(openFileInNewWindowFromMenu), keyEquivalent: "O")
+        openNewWinItem.keyEquivalentModifierMask = [.shift, .command]
+        openNewWinItem.target = self
+        fileMenu.addItem(openNewWinItem)
         fileMenu.addItem(NSMenuItem.separator())
         fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
 
@@ -706,6 +1385,8 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         windowMenuItem.submenu = windowMenu
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.miniaturize(_:)), keyEquivalent: "m")
         windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.zoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(NSMenuItem.separator())
+        windowMenu.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
 
         NSApp.mainMenu = mainMenu
     }
@@ -760,12 +1441,20 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             return
         }
 
+        didReportServerReady = false
+        serverOutputHandle?.readabilityHandler = nil
+        serverOutputHandle = nil
+        try? serverStdinWriteHandle?.close()
+        serverStdinWriteHandle = nil
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: nodeBin)
         proc.arguments = [serverScript, "--port", "0", "--no-server-info", "--watch-stdin"]
 
         var env = ProcessInfo.processInfo.environment
         env["DEVELOPER_ROOT"] = devRoot
+        let currentPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PATH"] = "\(devRoot)/bin:\(currentPath)"
         proc.environment = env
 
         let stdinPipe = Pipe()
@@ -788,7 +1477,11 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                     fh.readabilityHandler = nil
                     DispatchQueue.main.async {
                         guard let self, !self.isTerminating, !self.didReportServerReady else { return }
-                        self.showStartupError("FlipBook backend server exited before becoming ready.")
+                        if self.hasStartedServerOnce {
+                            self.handleUnexpectedServerExit(status: nil)
+                        } else {
+                            self.showStartupError("FlipBook backend server exited before becoming ready.")
+                        }
                     }
                     return
                 }
@@ -810,6 +1503,8 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                         DispatchQueue.main.async {
                             guard let self else { return }
                             self.didReportServerReady = true
+                            self.hasStartedServerOnce = true
+                            self.isRestartScheduled = false
                             self.onServerReady(port: port)
                         }
                     }
@@ -819,8 +1514,8 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
         proc.terminationHandler = { [weak self] finishedProc in
             DispatchQueue.main.async {
-                guard let self, !self.isTerminating, !self.didReportServerReady else { return }
-                self.showStartupError("FlipBook server terminated unexpectedly (status \(finishedProc.terminationStatus)).")
+                guard let self, !self.isTerminating else { return }
+                self.handleUnexpectedServerExit(status: finishedProc.terminationStatus)
             }
         }
 
@@ -835,22 +1530,79 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
-    private func onServerReady(port: Int) {
-        serverPort = port
-        if let firstFile = pendingFilePaths.last {
-            pendingFilePaths.removeAll()
-            registerAndLoad(filePath: firstFile)
+    private func handleUnexpectedServerExit(status: Int32?) {
+        guard !isTerminating else { return }
+        if !hasStartedServerOnce && !didReportServerReady {
+            let suffix = status.map { " (status \($0))" } ?? ""
+            showStartupError("FlipBook server terminated unexpectedly before startup\(suffix).")
+            return
+        }
+        guard !isRestartScheduled, !isShowingServerDisconnectAlert else { return }
+
+        serverProcess = nil
+        serverPort = 0
+        didReportServerReady = false
+        serverOutputHandle?.readabilityHandler = nil
+        serverOutputHandle = nil
+        try? serverStdinWriteHandle?.close()
+        serverStdinWriteHandle = nil
+
+        let now = ProcessInfo.processInfo.systemUptime
+        serverRestartTimestamps = serverRestartTimestamps.filter { (now - $0) < 30.0 }
+        serverRestartTimestamps.append(now)
+
+        if serverRestartTimestamps.count <= 3 {
+            isRestartScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, !self.isTerminating else { return }
+                self.isRestartScheduled = false
+                self.startBackendServer()
+            }
+            return
+        }
+
+        isShowingServerDisconnectAlert = true
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "FlipBook Backend Disconnected"
+        alert.informativeText = "The local PDF server stopped unexpectedly\(status.map { " (exit code \($0))" } ?? ""). Would you like to restart it?"
+        alert.addButton(withTitle: "Restart Server")
+        alert.addButton(withTitle: "Quit")
+        let resp = alert.runModal()
+        isShowingServerDisconnectAlert = false
+        if resp == .alertFirstButtonReturn {
+            serverRestartTimestamps.removeAll()
+            startBackendServer()
         } else {
-            loadUrl("http://127.0.0.1:\(port)/")
+            NSApp.terminate(nil)
         }
     }
 
-    private func loadUrl(_ urlStr: String) {
-        guard let url = URL(string: urlStr) else { return }
-        webView.load(URLRequest(url: url))
+    private func onServerReady(port: Int) {
+        serverPort = port
+        if windowControllers.isEmpty {
+            _ = createWindowController(loadUrlString: nil, activate: true)
+        }
+        let queued = pendingFilePaths
+        pendingFilePaths.removeAll()
+
+        if !queued.isEmpty {
+            for (idx, filePath) in queued.enumerated() {
+                if idx == 0, let primary = preferredWindowController() {
+                    registerAndLoad(filePath: filePath, targetWindow: primary)
+                } else {
+                    openLocalPdfPath(filePath, openInNewWindow: true)
+                }
+            }
+            return
+        }
+
+        for wc in windowControllers {
+            wc.reloadForServerPort(port)
+        }
     }
 
-    private func isLocalServerURL(_ url: URL) -> Bool {
+    func isLocalServerURL(_ url: URL) -> Bool {
         guard serverPort > 0,
               url.scheme?.lowercased() == "http",
               let host = url.host?.lowercased(),
@@ -860,228 +1612,66 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         return (url.port ?? 80) == serverPort
     }
 
-    private func syncWindowChromeState(isFullScreen: Bool? = nil) {
-        guard isWebLoaded else { return }
-        let full = isFullScreen ?? window?.styleMask.contains(.fullScreen) ?? false
-        webView.evaluateJavaScript(
-            "document.documentElement.classList.add('mac-native-window'); document.documentElement.classList.toggle('mac-fullscreen', \(full ? "true" : "false"));",
-            completionHandler: nil
-        )
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        isWebLoaded = true
-        syncWindowChromeState()
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        if (error as NSError).code == NSURLErrorCancelled { return }
-        presentAlertSheet(title: "Navigation Error", message: error.localizedDescription)
-    }
-
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if (error as NSError).code == NSURLErrorCancelled { return }
-        presentAlertSheet(title: "Failed to Load Reader", message: error.localizedDescription)
-    }
-
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        isWebLoaded = false
-        if serverPort > 0 {
-            loadUrl("http://127.0.0.1:\(serverPort)/")
-        }
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        decidePolicyFor navigationAction: WKNavigationAction,
-        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    func openLocalPdfPath(
+        _ path: String,
+        relinkFromId: String? = nil,
+        targetWindow: FlipBookWindowController? = nil,
+        openInNewWindow: Bool = false
     ) {
-        guard let url = navigationAction.request.url else {
-            decisionHandler(.cancel)
-            return
-        }
-        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
-        if isLocalServerURL(url) {
-            decisionHandler(.allow)
-            return
-        }
-        let scheme = url.scheme?.lowercased() ?? ""
-        if !isMainFrame && (scheme == "about" || scheme == "blob" || scheme == "data") {
-            decisionHandler(.allow)
-            return
-        }
-        if url.isFileURL {
-            let resolved = url.resolvingSymlinksInPath()
-            if resolved.pathExtension.lowercased() == "pdf" {
-                openLocalPdfPath(resolved.path)
-            }
-            decisionHandler(.cancel)
-            return
-        }
-        if scheme == "http" || scheme == "https" || scheme == "mailto" {
-            NSWorkspace.shared.open(url)
-        }
-        decisionHandler(.cancel)
-    }
-
-    // MARK: - WKUIDelegate
-
-    func webView(
-        _ webView: WKWebView,
-        runOpenPanelWith parameters: WKOpenPanelParameters,
-        initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping ([URL]?) -> Void
-    ) {
-        let panel = NSOpenPanel()
-        panel.title = "Open PDF Book"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-        panel.allowedContentTypes = [.pdf]
-
-        let handleResponse: (NSApplication.ModalResponse) -> Void = { resp in
-            completionHandler(resp == .OK ? panel.urls : nil)
-        }
-        if let win = window, win.attachedSheet == nil {
-            panel.beginSheetModal(for: win, completionHandler: handleResponse)
-        } else {
-            handleResponse(panel.runModal())
-        }
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        runJavaScriptAlertPanelWithMessage message: String,
-        initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping () -> Void
-    ) {
-        let alert = NSAlert()
-        alert.messageText = "FlipBook Reader"
-        alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        if let win = window, win.attachedSheet == nil {
-            alert.beginSheetModal(for: win) { _ in completionHandler() }
-        } else {
-            alert.runModal()
-            completionHandler()
-        }
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        runJavaScriptConfirmPanelWithMessage message: String,
-        initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping (Bool) -> Void
-    ) {
-        let alert = NSAlert()
-        alert.messageText = "FlipBook Reader"
-        alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
-        if let win = window, win.attachedSheet == nil {
-            alert.beginSheetModal(for: win) { resp in
-                completionHandler(resp == .alertFirstButtonReturn)
-            }
-        } else {
-            completionHandler(alert.runModal() == .alertFirstButtonReturn)
-        }
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        runJavaScriptTextInputPanelWithPrompt prompt: String,
-        defaultText: String?,
-        initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping (String?) -> Void
-    ) {
-        let alert = NSAlert()
-        alert.messageText = "FlipBook Reader"
-        alert.informativeText = prompt
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-        input.stringValue = defaultText ?? ""
-        alert.accessoryView = input
-        let finish: (NSApplication.ModalResponse) -> Void = { resp in
-            completionHandler(resp == .alertFirstButtonReturn ? input.stringValue : nil)
-        }
-        if let win = window, win.attachedSheet == nil {
-            alert.beginSheetModal(for: win, completionHandler: finish)
-        } else {
-            finish(alert.runModal())
-        }
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        createWebViewWith configuration: WKWebViewConfiguration,
-        for navigationAction: WKNavigationAction,
-        windowFeatures: WKWindowFeatures
-    ) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            if isLocalServerURL(url) {
-                webView.load(navigationAction.request)
-            } else {
-                let scheme = url.scheme?.lowercased() ?? ""
-                if scheme == "http" || scheme == "https" || scheme == "mailto" {
-                    NSWorkspace.shared.open(url)
-                }
-            }
-        }
-        return nil
-    }
-
-    func windowWillEnterFullScreen(_ notification: Notification) {
-        syncWindowChromeState(isFullScreen: true)
-    }
-
-    func windowDidEnterFullScreen(_ notification: Notification) {
-        syncWindowChromeState(isFullScreen: true)
-    }
-
-    func windowWillExitFullScreen(_ notification: Notification) {
-        syncWindowChromeState(isFullScreen: false)
-    }
-
-    func windowDidExitFullScreen(_ notification: Notification) {
-        syncWindowChromeState(isFullScreen: false)
-    }
-
-    private func openLocalPdfPath(_ path: String) {
         if serverPort == 0 {
-            pendingFilePaths.append(path)
+            if !pendingFilePaths.contains(path) {
+                pendingFilePaths.append(path)
+            }
             return
         }
-        registerAndLoad(filePath: path)
+        if openInNewWindow {
+            let wc = createWindowController(loadUrlString: nil, activate: true)
+            registerAndLoad(filePath: path, relinkFromId: relinkFromId, targetWindow: wc)
+            return
+        }
+        let win = targetWindow ?? preferredWindowController() ?? createWindowController(loadUrlString: nil, activate: true)
+        registerAndLoad(filePath: path, relinkFromId: relinkFromId, targetWindow: win)
     }
 
-    private func registerAndLoad(filePath: String) {
+    private func registerAndLoad(
+        filePath: String,
+        relinkFromId: String? = nil,
+        targetWindow: FlipBookWindowController
+    ) {
         guard serverPort > 0,
               let url = URL(string: "http://127.0.0.1:\(serverPort)/api/open") else { return }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let payload: [String: Any] = ["path": filePath]
+        var payload: [String: Any] = ["path": filePath]
+        if let relinkId = relinkFromId, !relinkId.isEmpty {
+            payload["relinkFromId"] = relinkId
+        }
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+        URLSession.shared.dataTask(with: req) { [weak self, weak targetWindow] data, resp, err in
             guard let self else { return }
             let httpStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             if httpStatus == 200, let id = json?["id"] as? String, !id.isEmpty {
+                let relocated = (json?["relocatedFrom"] as? String)?.isEmpty == false
                 DispatchQueue.main.async {
-                    if self.isWebLoaded {
+                    guard let win = targetWindow else { return }
+                    win.currentBookId = id
+                    win.currentRequestedUrl = "http://127.0.0.1:\(self.serverPort)/?book=\(id)"
+                    if win.isWebLoaded {
                         let safeId = id
                             .replacingOccurrences(of: "\\", with: "\\\\")
                             .replacingOccurrences(of: "'", with: "\\'")
-                        self.webView.evaluateJavaScript(
-                            "if (typeof window.openBookById === 'function') { window.openBookById('\(safeId)'); } else { window.location.href = '/?book=\(safeId)'; }",
+                        win.webView.evaluateJavaScript(
+                            "if (typeof window.openBookById === 'function') { window.openBookById('\(safeId)', null, \(relocated ? "true" : "false")); } else { window.location.href = '/?book=\(safeId)'; }",
                             completionHandler: nil
                         )
                     } else {
-                        self.loadUrl("http://127.0.0.1:\(self.serverPort)/?book=\(id)")
+                        win.loadUrl("http://127.0.0.1:\(self.serverPort)/?book=\(id)")
                     }
+                    win.window.makeKeyAndOrderFront(nil)
                 }
                 return
             }
@@ -1090,10 +1680,11 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                 ?? err?.localizedDescription
                 ?? "Server returned status \(httpStatus)"
             DispatchQueue.main.async {
-                if !self.isWebLoaded {
-                    self.loadUrl("http://127.0.0.1:\(self.serverPort)/")
+                guard let win = targetWindow else { return }
+                if !win.isWebLoaded {
+                    win.loadUrl("http://127.0.0.1:\(self.serverPort)/")
                 }
-                self.presentAlertSheet(
+                win.presentAlertSheet(
                     title: "Could Not Open PDF",
                     message: "\(URL(fileURLWithPath: filePath).lastPathComponent): \(errMsg)"
                 )
@@ -1105,194 +1696,66 @@ final class FlipBookAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         guard let mode = sender.representedObject as? String, !mode.isEmpty else { return }
         let safeMode = mode.replacingOccurrences(of: "'", with: "")
         DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript(
+            self?.preferredWindowController()?.webView.evaluateJavaScript(
                 "window.__flipbookApplyLayout && window.__flipbookApplyLayout('\(safeMode)');",
                 completionHandler: nil
             )
         }
     }
 
-    @objc private func openFileDialog() {
+    @objc private func newReaderWindow() {
+        let url: String?
+        if serverPort > 0 {
+            let hasOpenBook = windowControllers.contains { !($0.currentBookId ?? "").isEmpty }
+            url = hasOpenBook
+                ? "http://127.0.0.1:\(serverPort)/?library=1"
+                : "http://127.0.0.1:\(serverPort)/"
+        } else {
+            url = nil
+        }
+        _ = createWindowController(loadUrlString: url, activate: true)
+    }
+
+    @objc private func openFileDialogFromMenu() {
+        openFileDialog(relinkFromId: nil, in: preferredWindowController())
+    }
+
+    @objc private func openFileInNewWindowFromMenu() {
         let panel = NSOpenPanel()
-        panel.title = "Open PDF Book"
+        panel.title = "Open PDF in New Window"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.pdf]
         let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
             if resp == .OK, let url = panel.url {
-                self?.openLocalPdfPath(url.path)
+                self?.openLocalPdfPath(url.path, openInNewWindow: true)
             }
         }
-        if let win = window, win.attachedSheet == nil {
+        if let win = preferredWindowController()?.window, win.attachedSheet == nil {
             panel.beginSheetModal(for: win, completionHandler: handleResponse)
         } else {
             handleResponse(panel.runModal())
         }
     }
 
-    private func resolveNativeJsCallback(_ callbackId: String?, ok: Bool) {
-        guard let id = callbackId, !id.isEmpty else { return }
-        let safeId = id
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "'", with: "\\'")
-        DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript(
-                "window.__flipbookResolveNative && window.__flipbookResolveNative('\(safeId)', \(ok ? "true" : "false"));",
-                completionHandler: nil
-            )
-        }
-    }
-
-    private func saveFileWithPanel(filename: String, data: Data, ext: String, callbackId: String?) {
-        let panel = NSSavePanel()
-        panel.title = ext == "png" ? "Save Snip PNG" : "Save File"
-        panel.nameFieldStringValue = filename.replacingOccurrences(of: "/", with: "-")
-        panel.canCreateDirectories = true
-        if !ext.isEmpty, let ut = UTType(filenameExtension: ext) {
-            panel.allowedContentTypes = [ut]
-        }
-        let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
-            guard resp == .OK, let dest = panel.url else {
-                self?.resolveNativeJsCallback(callbackId, ok: false)
-                return
-            }
-            do {
-                try data.write(to: dest, options: .atomic)
-                self?.resolveNativeJsCallback(callbackId, ok: true)
-            } catch {
-                self?.resolveNativeJsCallback(callbackId, ok: false)
+    func openFileDialog(relinkFromId: String? = nil, in targetWindow: FlipBookWindowController? = nil) {
+        let panel = NSOpenPanel()
+        panel.title = (relinkFromId?.isEmpty == false) ? "Locate Moved PDF Book" : "Open PDF Book"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.pdf]
+        let winController = targetWindow ?? preferredWindowController()
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self, weak winController] resp in
+            if resp == .OK, let url = panel.url {
+                self?.openLocalPdfPath(url.path, relinkFromId: relinkFromId, targetWindow: winController)
             }
         }
-        if let win = window, win.attachedSheet == nil {
+        if let win = winController?.window, win.attachedSheet == nil {
             panel.beginSheetModal(for: win, completionHandler: handleResponse)
         } else {
             handleResponse(panel.runModal())
-        }
-    }
-
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let dict = message.body as? [String: Any],
-              let action = dict["action"] as? String else { return }
-        let callbackId = dict["callbackId"] as? String
-        if action == "pickFile" {
-            DispatchQueue.main.async { [weak self] in
-                self?.openFileDialog()
-            }
-        } else if action == "toggleFullscreen" {
-            DispatchQueue.main.async { [weak self] in
-                self?.window?.toggleFullScreen(nil)
-            }
-        } else if action == "playSound" {
-            let preset = (dict["preset"] as? String) ?? "uppbeat-book"
-            let volume = (dict["volume"] as? NSNumber)?.floatValue ?? 0.84
-            soundEngine?.play(presetId: preset, volume: volume)
-        } else if action == "prepareSound" {
-            let preset = dict["preset"] as? String
-            soundEngine?.prepare(presetId: preset)
-        } else if action == "setAmbient" {
-            let preset = (dict["preset"] as? String) ?? "off"
-            let volume = (dict["volume"] as? NSNumber)?.floatValue ?? 30.0
-            ambientEngine?.setAmbient(preset: preset, volume: volume)
-        } else if action == "setAmbientVolume" {
-            let volume = (dict["volume"] as? NSNumber)?.floatValue ?? 30.0
-            ambientEngine?.setVolume(volume)
-        } else if action == "copyPng" {
-            let raw = (dict["dataUrl"] as? String) ?? ""
-            let b64 = raw.components(separatedBy: ",").last ?? raw
-            guard let pngData = Data(base64Encoded: b64) else {
-                resolveNativeJsCallback(callbackId, ok: false)
-                return
-            }
-            DispatchQueue.main.async { [weak self] in
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                var ok = pb.setData(pngData, forType: .png)
-                if !ok, let img = NSImage(data: pngData) {
-                    ok = pb.writeObjects([img])
-                }
-                self?.resolveNativeJsCallback(callbackId, ok: ok)
-            }
-        } else if action == "copyText" {
-            let text = (dict["text"] as? String) ?? ""
-            DispatchQueue.main.async { [weak self] in
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                let ok = pb.setString(text, forType: .string)
-                self?.resolveNativeJsCallback(callbackId, ok: ok)
-            }
-        } else if action == "lookUp" {
-            let text = ((dict["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return }
-            let x = (dict["x"] as? NSNumber)?.doubleValue ?? Double(webView?.bounds.midX ?? 200)
-            let y = (dict["y"] as? NSNumber)?.doubleValue ?? Double(webView?.bounds.midY ?? 200)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let wv = self.webView else { return }
-                let clipped = String(text.prefix(120))
-                let pt = NSPoint(
-                    x: max(12, min(CGFloat(x), max(12, wv.bounds.width - 12))),
-                    y: max(12, min(CGFloat(y), max(12, wv.bounds.height - 12)))
-                )
-                wv.showDefinition(for: NSAttributedString(string: clipped), at: pt)
-            }
-        } else if action == "translate" {
-            let text = ((dict["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return }
-            let x = (dict["x"] as? NSNumber)?.doubleValue ?? Double(webView?.bounds.midX ?? 200)
-            let y = (dict["y"] as? NSNumber)?.doubleValue ?? Double(webView?.bounds.midY ?? 200)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let wv = self.webView else { return }
-                let clipped = String(text.prefix(1500))
-                if #available(macOS 15.0, *) {
-                    let bridge: NativeTranslateBridge
-                    if let existing = self.translateBridgeObj as? NativeTranslateBridge {
-                        bridge = existing
-                    } else {
-                        bridge = NativeTranslateBridge()
-                        self.translateBridgeObj = bridge
-                    }
-                    bridge.present(text: clipped, at: NSPoint(x: x, y: y), in: wv)
-                } else {
-                    var comps = URLComponents(string: "https://translate.google.com/")!
-                    comps.queryItems = [
-                        URLQueryItem(name: "sl", value: "auto"),
-                        URLQueryItem(name: "tl", value: "en"),
-                        URLQueryItem(name: "text", value: clipped),
-                    ]
-                    if let url = comps.url {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-            }
-        } else if action == "saveFile" {
-            let filename = (dict["filename"] as? String) ?? "export.bin"
-            let ext = (dict["ext"] as? String) ?? ""
-            var fileData: Data?
-            if let b64 = dict["dataBase64"] as? String {
-                let clean = b64.components(separatedBy: ",").last ?? b64
-                fileData = Data(base64Encoded: clean)
-            } else if let txt = dict["text"] as? String {
-                fileData = txt.data(using: .utf8)
-            }
-            guard let dataToWrite = fileData else {
-                resolveNativeJsCallback(callbackId, ok: false)
-                return
-            }
-            DispatchQueue.main.async { [weak self] in
-                self?.saveFileWithPanel(filename: filename, data: dataToWrite, ext: ext, callbackId: callbackId)
-            }
-        }
-    }
-
-    private func presentAlertSheet(title: String, message: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        if let win = window, win.attachedSheet == nil {
-            alert.beginSheetModal(for: win, completionHandler: nil)
-        } else {
-            alert.runModal()
         }
     }
 

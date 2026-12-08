@@ -5,6 +5,11 @@
   "type": "module",
   "description": "Local FlipHTML5-style PDF Flipbook Reader for macOS",
   "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "check": "node --check server.mjs && node --check public/app.js && node --check public/flip-engine.js && node --check public/sound.js",
+    "test": "node --test test/*.test.mjs"
+  },
   "dependencies": {
     "pdfjs-dist": "^4.10.38"
   }

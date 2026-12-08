@@ -265,7 +265,24 @@ const els = {
   lookupTranslateLink: document.getElementById('lookupTranslateLink'),
   aboutModal: document.getElementById('aboutModal'),
   btnCloseAbout: document.getElementById('btnCloseAbout'),
+  confirmModal: document.getElementById('confirmModal'),
+  confirmModalTitle: document.getElementById('confirmModalTitle'),
+  confirmModalMessage: document.getElementById('confirmModalMessage'),
+  btnConfirmClose: document.getElementById('btnConfirmClose'),
+  btnConfirmCancel: document.getElementById('btnConfirmCancel'),
+  btnConfirmOk: document.getElementById('btnConfirmOk'),
+  passwordModal: document.getElementById('passwordModal'),
+  passwordModalTitle: document.getElementById('passwordModalTitle'),
+  passwordModalBookTitle: document.getElementById('passwordModalBookTitle'),
+  passwordPromptForm: document.getElementById('passwordPromptForm'),
+  passwordInput: document.getElementById('passwordInput'),
+  btnTogglePasswordVis: document.getElementById('btnTogglePasswordVis'),
+  passwordError: document.getElementById('passwordError'),
+  btnPasswordClose: document.getElementById('btnPasswordClose'),
+  btnPasswordCancel: document.getElementById('btnPasswordCancel'),
   appToast: document.getElementById('appToast'),
+  appToastText: document.getElementById('appToastText'),
+  appToastAction: document.getElementById('appToastAction'),
 
   btnMore: document.getElementById('btnMore'),
   btnThumbs: document.getElementById('btnThumbs'),
@@ -296,6 +313,8 @@ const state = {
   totalPages: 0,
   currentIndex: 0, // 0-based index reported by PageFlip
   pageAspect: 0.72,
+  pageAspects: [],
+  pageLabels: null,
   pageW: 400,
   pageH: 550,
   orientation: 'landscape', // 'landscape' | 'portrait'
@@ -352,6 +371,9 @@ const state = {
   textCache: new Map(), // 1-based pageNum -> string
   bookmarks: [],
   stickyTabs: [], // [{ id, page, label, color }]
+  annotationUndoStack: [],
+  bookUpdatedAtMs: 0,
+  hasDirtyPersist: false,
   stickyEditPage: null,
   stickyEditColor: 'coral',
   ctxTargetPage: null,
@@ -429,15 +451,212 @@ function clamp(n, min, max) {
 }
 
 let toastTimer = 0;
-function showToast(message, { isError = false, durationMs = 3800 } = {}) {
+let activeToastAction = null;
+function hideToast() {
+  clearTimeout(toastTimer);
+  toastTimer = 0;
+  activeToastAction = null;
+  if (els.appToastAction) els.appToastAction.hidden = true;
+  if (els.appToast) els.appToast.hidden = true;
+}
+
+function showToast(message, { isError = false, durationMs = 3800, actionLabel = null, onAction = null } = {}) {
   if (!els.appToast || !message) return;
   clearTimeout(toastTimer);
-  els.appToast.textContent = String(message);
+  activeToastAction = typeof onAction === 'function' ? onAction : null;
+  if (els.appToastText) {
+    els.appToastText.textContent = String(message);
+  } else {
+    els.appToast.textContent = String(message);
+  }
+  if (els.appToastAction) {
+    if (actionLabel && activeToastAction) {
+      els.appToastAction.textContent = String(actionLabel);
+      els.appToastAction.hidden = false;
+    } else {
+      els.appToastAction.hidden = true;
+    }
+  }
   els.appToast.classList.toggle('is-error', Boolean(isError));
   els.appToast.hidden = false;
   toastTimer = setTimeout(() => {
-    if (els.appToast) els.appToast.hidden = true;
+    hideToast();
   }, durationMs);
+}
+
+const modalFocusReturnMap = new WeakMap();
+const MODAL_FOCUSABLE_SELECTOR = 'button:not([disabled]):not([hidden]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getVisibleTopModal() {
+  const stack = [
+    els.passwordModal,
+    els.confirmModal,
+    els.lookupModal,
+    els.shortcutsModal,
+    els.aboutModal,
+    els.libraryModal,
+  ];
+  return stack.find((m) => m && !m.hidden) || null;
+}
+
+function getModalFocusableElements(modalEl) {
+  if (!modalEl) return [];
+  return Array.from(modalEl.querySelectorAll(MODAL_FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.closest('[hidden]')) return false;
+    return el.offsetParent !== null || getComputedStyle(el).position === 'fixed';
+  });
+}
+
+function captureModalOpener(modalEl) {
+  if (!modalEl) return;
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && !modalEl.contains(active) && !modalFocusReturnMap.has(modalEl)) {
+    modalFocusReturnMap.set(modalEl, active);
+  }
+}
+
+function focusModalOnOpen(modalEl, preferredEl = null) {
+  if (!modalEl) return;
+  captureModalOpener(modalEl);
+  requestAnimationFrame(() => {
+    if (modalEl.hidden) return;
+    const focusables = getModalFocusableElements(modalEl);
+    const target = (preferredEl && focusables.includes(preferredEl)) ? preferredEl : (focusables[0] || modalEl);
+    target?.focus?.({ preventScroll: true });
+  });
+}
+
+function restoreFocusAfterModalClose(modalEl) {
+  if (!modalEl) return;
+  const opener = modalFocusReturnMap.get(modalEl);
+  modalFocusReturnMap.delete(modalEl);
+  if (opener && opener.isConnected && !opener.closest('[hidden]')) {
+    requestAnimationFrame(() => opener.focus?.({ preventScroll: true }));
+  }
+}
+
+let confirmDialogResolver = null;
+function resolveConfirmDialog(accepted) {
+  const resolver = confirmDialogResolver;
+  confirmDialogResolver = null;
+  if (els.confirmModal) els.confirmModal.hidden = true;
+  restoreFocusAfterModalClose(els.confirmModal);
+  if (resolver) resolver(Boolean(accepted));
+}
+
+function requestDestructiveConfirm({ title = 'Confirm Action', message = '', confirmLabel = 'Delete' } = {}) {
+  if (!els.confirmModal) return Promise.resolve(true);
+  if (confirmDialogResolver) {
+    confirmDialogResolver(false);
+    confirmDialogResolver = null;
+  }
+  if (els.confirmModalTitle) els.confirmModalTitle.textContent = title;
+  if (els.confirmModalMessage) els.confirmModalMessage.textContent = message;
+  if (els.btnConfirmOk) els.btnConfirmOk.textContent = confirmLabel;
+  captureModalOpener(els.confirmModal);
+  els.confirmModal.hidden = false;
+  focusModalOnOpen(els.confirmModal, els.btnConfirmCancel);
+  return new Promise((resolve) => {
+    confirmDialogResolver = resolve;
+  });
+}
+
+let passwordDialogResolver = null;
+function resolvePasswordDialog(passwordValue) {
+  const resolver = passwordDialogResolver;
+  passwordDialogResolver = null;
+  if (els.passwordModal) els.passwordModal.hidden = true;
+  if (els.passwordInput) {
+    els.passwordInput.value = '';
+    els.passwordInput.type = 'password';
+  }
+  if (els.btnTogglePasswordVis) {
+    els.btnTogglePasswordVis.textContent = 'Show';
+    els.btnTogglePasswordVis.setAttribute('aria-pressed', 'false');
+  }
+  if (els.passwordError) {
+    els.passwordError.textContent = '';
+    els.passwordError.hidden = true;
+  }
+  restoreFocusAfterModalClose(els.passwordModal);
+  if (resolver) resolver(passwordValue);
+}
+
+function requestPdfPassword({ title = 'Book', incorrect = false } = {}) {
+  if (!els.passwordModal || !els.passwordInput) return Promise.resolve(null);
+  if (passwordDialogResolver) {
+    passwordDialogResolver(null);
+    passwordDialogResolver = null;
+  }
+  captureModalOpener(els.passwordModal);
+  if (els.passwordModalTitle) {
+    els.passwordModalTitle.textContent = incorrect ? 'Incorrect Password' : 'Password Required';
+  }
+  if (els.passwordModalBookTitle) {
+    els.passwordModalBookTitle.textContent = title || 'Encrypted PDF Document';
+  }
+  if (els.passwordError) {
+    els.passwordError.textContent = incorrect ? 'The password was incorrect. Please try again.' : '';
+    els.passwordError.hidden = !incorrect;
+  }
+  els.passwordInput.type = 'password';
+  els.passwordInput.value = '';
+  if (els.btnTogglePasswordVis) {
+    els.btnTogglePasswordVis.textContent = 'Show';
+    els.btnTogglePasswordVis.setAttribute('aria-pressed', 'false');
+  }
+  els.passwordModal.hidden = false;
+  requestAnimationFrame(() => {
+    els.passwordInput.focus();
+  });
+  return new Promise((resolve) => {
+    passwordDialogResolver = resolve;
+  });
+}
+
+function cloneAnnotationCollection(items) {
+  return (items || []).map((item) => ({
+    ...item,
+    ...(Array.isArray(item.rects) ? { rects: item.rects.map((r) => ({ ...r })) } : {}),
+    ...(item.snipRect ? { snipRect: { ...item.snipRect } } : {}),
+  }));
+}
+
+function pushAnnotationUndoSnapshot(label) {
+  if (!state.pdfDoc) return;
+  state.annotationUndoStack.push({
+    label: String(label || 'Removed item'),
+    bookmarks: [...state.bookmarks],
+    stickyTabs: cloneAnnotationCollection(state.stickyTabs),
+    highlights: cloneAnnotationCollection(state.highlights),
+    marginNotes: cloneAnnotationCollection(state.marginNotes),
+  });
+  if (state.annotationUndoStack.length > 25) {
+    state.annotationUndoStack.shift();
+  }
+}
+
+function undoLastAnnotationChange() {
+  const snap = state.annotationUndoStack.pop();
+  if (!snap || !state.pdfDoc) return false;
+  state.bookmarks = [...snap.bookmarks];
+  state.stickyTabs = normalizeStickyTabs(snap.stickyTabs);
+  state.highlights = normalizeHighlightsList(snap.highlights);
+  state.marginNotes = normalizeMarginNotes(snap.marginNotes);
+  hideHighlightPopover();
+  closeMarginNotePopover();
+  closeStickyTabPopover();
+  repaintRenderedHighlights();
+  repaintAllMarginNotes();
+  if (Number.isInteger(singleStackMeta.renderedIdx)) {
+    appendMiniPageOverlays(els.scsTopCard, singleStackMeta.renderedIdx, { tinyStack: true });
+  }
+  state.pageFlip?.refreshSnapshots?.();
+  updateBookmarkUi();
+  updateHighlightsUi();
+  schedulePersistState();
+  showToast(`Restored: ${snap.label}`, { durationMs: 2400 });
+  return true;
 }
 
 function escapeHtml(str) {
@@ -472,25 +691,152 @@ function getScrollWrapOffset(wrapEl) {
   return { left: wrapEl.offsetLeft, top: wrapEl.offsetTop };
 }
 
+function getPageSheetEl(pageNode) {
+  return pageNode?.querySelector('.fb-page-sheet') || pageNode;
+}
+
+function getPageBoxRect(pageNode) {
+  return getPageSheetEl(pageNode)?.getBoundingClientRect?.() || null;
+}
+
+function getPageNaturalAspect(idx) {
+  const a = state.pageAspects?.[idx];
+  return Number.isFinite(a) && a > 0 ? clamp(a, 0.25, 4.0) : clamp(state.pageAspect || 0.72, 0.25, 4.0);
+}
+
+function getFittedPageMetrics(idx, frameW, frameH) {
+  const natAspect = getPageNaturalAspect(idx);
+  const frameAspect = frameW / Math.max(1, frameH);
+  let w = frameW;
+  let h = frameH;
+  let left = 0;
+  let top = 0;
+  let isFitted = false;
+  if (Math.abs(natAspect - frameAspect) > 0.008) {
+    isFitted = true;
+    if (natAspect > frameAspect) {
+      w = frameW;
+      h = Math.max(1, Math.round(frameW / natAspect));
+      top = Math.round((frameH - h) / 2);
+    } else {
+      h = frameH;
+      w = Math.max(1, Math.round(frameH * natAspect));
+      left = Math.round((frameW - w) / 2);
+    }
+  }
+  return { w, h, left, top, isFitted, natAspect };
+}
+
+function getScrollPageDimensions(idx, zoom = state.zoom || 1) {
+  const baseW = Math.max(120, Math.round(state.pageW * zoom));
+  const baseH = Math.max(160, Math.round(state.pageH * zoom));
+  const natAspect = getPageNaturalAspect(idx);
+  const refAspect = clamp(state.pageAspect || 0.72, 0.25, 4.0);
+  if (Math.abs(natAspect - refAspect) <= 0.008) {
+    return { w: baseW, h: baseH };
+  }
+  const vpW = els.scrollViewport?.clientWidth || els.stage?.clientWidth || 1200;
+  const maxW = Math.max(baseW, Math.round(Math.min(vpW * 0.92 * Math.max(1, zoom), baseW * 1.5)));
+  const maxH = Math.max(baseH, Math.round(baseH * 1.4));
+  let w = Math.round(Math.sqrt(baseW * baseH * natAspect));
+  let h = Math.round(w / natAspect);
+  if (w > maxW) {
+    w = maxW;
+    h = Math.round(w / natAspect);
+  }
+  if (h > maxH) {
+    h = maxH;
+    w = Math.round(h * natAspect);
+  }
+  return { w: Math.max(120, w), h: Math.max(120, h) };
+}
+
+function updateAllScrollPageWrapSizes(zoom = state.committedZoom || state.zoom || 1) {
+  const wraps = els.scrollPages?.children;
+  if (!wraps?.length) return;
+  const baseW = Math.max(120, Math.round(state.pageW * zoom));
+  const baseH = Math.max(160, Math.round(state.pageH * zoom));
+  const refAspect = clamp(state.pageAspect || 0.72, 0.25, 4.0);
+  els.scrollPages.style.setProperty('--scroll-page-w', `${baseW}px`);
+  els.scrollPages.style.setProperty('--scroll-page-h', `${baseH}px`);
+  for (let i = 0; i < wraps.length; i++) {
+    const wrap = wraps[i];
+    const natAspect = getPageNaturalAspect(i);
+    if (Math.abs(natAspect - refAspect) <= 0.008) {
+      wrap.style.width = '';
+      wrap.style.height = '';
+    } else {
+      const dims = getScrollPageDimensions(i, zoom);
+      wrap.style.width = `${dims.w}px`;
+      wrap.style.height = `${dims.h}px`;
+    }
+  }
+}
+
+function syncScrollPageWrapAspect(idx, natAspect) {
+  if (!Number.isFinite(natAspect) || natAspect <= 0) return;
+  state.pageAspects[idx] = natAspect;
+  if (state.scrollMode !== 'scroll') return;
+  const wrap = els.scrollPages?.children?.[idx];
+  if (!wrap) return;
+  const zoom = state.committedZoom || state.zoom || 1;
+  const dims = getScrollPageDimensions(idx, zoom);
+  const prevW = wrap.offsetWidth;
+  const prevH = wrap.offsetHeight;
+  if (Math.abs(dims.w - prevW) <= 1 && Math.abs(dims.h - prevH) <= 1) return;
+  const sv = els.scrollViewport;
+  const oldBottom = getScrollWrapOffset(wrap).top + prevH;
+  wrap.style.width = `${dims.w}px`;
+  wrap.style.height = `${dims.h}px`;
+  if (sv && !state.isScrollingActive && oldBottom < sv.scrollTop - 4) {
+    const deltaH = dims.h - prevH;
+    if (deltaH !== 0) {
+      state.programmaticScrollUntil = performance.now() + 80;
+      sv.scrollTop = Math.max(0, sv.scrollTop + deltaH);
+    }
+  }
+}
+
+function findScrollWrapIndexAtY(targetY) {
+  const wraps = els.scrollPages?.children;
+  const n = wraps?.length || 0;
+  if (!n) return 0;
+  let lo = 0;
+  let hi = n - 1;
+  let ans = n - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const w = wraps[mid];
+    const top = getScrollWrapOffset(w).top;
+    const bottom = top + (w.offsetHeight || state.pageH);
+    if (bottom >= targetY) {
+      ans = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return ans;
+}
+
 function getVisibleScrollIndices() {
   if (!state.totalPages || state.scrollMode !== 'scroll' || !els.scrollViewport || !els.scrollPages) {
     return [];
   }
-  const n = els.scrollPages.children.length;
+  const wraps = els.scrollPages.children;
+  const n = wraps.length;
   if (!n || !els.scrollViewport.clientHeight) return getVisibleIndices(state.currentIndex);
   const sv = els.scrollViewport;
-  const pageH = Math.max(160, Math.round(state.pageH * (state.committedZoom || state.zoom || 1)));
-  const stride = pageH + 18;
-  const firstWrap = els.scrollPages.children[0];
-  const baseTop = firstWrap ? getScrollWrapOffset(firstWrap).top : 54;
   const viewTop = sv.scrollTop - 120;
   const viewBottom = sv.scrollTop + sv.clientHeight + 120;
-  const firstIdx = clamp(Math.floor((viewTop - baseTop) / stride), 0, n - 1);
-  const lastIdx = clamp(Math.floor((viewBottom - baseTop) / stride), firstIdx, n - 1);
+  const firstIdx = findScrollWrapIndexAtY(viewTop);
   const hits = [];
-  for (let i = firstIdx; i <= lastIdx; i++) {
-    const top = baseTop + i * stride;
-    if (top + pageH >= viewTop && top <= viewBottom) {
+  for (let i = firstIdx; i < n; i++) {
+    const w = wraps[i];
+    const top = getScrollWrapOffset(w).top;
+    const h = w.offsetHeight || state.pageH;
+    if (top > viewBottom) break;
+    if (top + h >= viewTop) {
       hits.push(i);
     }
   }
@@ -519,10 +865,68 @@ function getVisibleIndices(idx = state.currentIndex) {
   return left + 1 < state.totalPages ? [left, left + 1] : [left];
 }
 
+function hasCustomPageLabels() {
+  const labels = state.pageLabels;
+  if (!Array.isArray(labels) || !labels.length) return false;
+  for (let i = 0; i < labels.length; i++) {
+    const lbl = typeof labels[i] === 'string' ? labels[i].trim() : '';
+    if (lbl && lbl !== String(i + 1)) return true;
+  }
+  return false;
+}
+
+function getPageDisplayLabel(oneBasedPage) {
+  const p = clamp(Math.floor(oneBasedPage) || 1, 1, Math.max(1, state.totalPages || 1));
+  const raw = state.pageLabels?.[p - 1];
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  return trimmed || String(p);
+}
+
+function formatPageRef(oneBasedPage) {
+  const p = clamp(Math.floor(oneBasedPage) || 1, 1, Math.max(1, state.totalPages || 1));
+  const lbl = getPageDisplayLabel(p);
+  return hasCustomPageLabels() && lbl !== String(p) ? `${lbl} (${p})` : String(p);
+}
+
+function resolvePageQueryToNumber(rawQuery) {
+  const q = String(rawQuery || '').trim();
+  if (!q || !state.totalPages) return null;
+  if (/^\d+$/.test(q)) {
+    return clamp(parseInt(q, 10), 1, state.totalPages);
+  }
+  if (Array.isArray(state.pageLabels)) {
+    const exactIdx = state.pageLabels.findIndex((l) => typeof l === 'string' && l.trim() === q);
+    if (exactIdx !== -1) return exactIdx + 1;
+    const lowerQ = q.toLowerCase();
+    const ciIdx = state.pageLabels.findIndex((l) => typeof l === 'string' && l.trim().toLowerCase() === lowerQ);
+    if (ciIdx !== -1) return ciIdx + 1;
+  }
+  const stripped = q.replace(/^(?:p\.?|page)\s*/i, '');
+  if (/^\d+$/.test(stripped)) {
+    return clamp(parseInt(stripped, 10), 1, state.totalPages);
+  }
+  const numMatch = /(\d+)/.exec(q);
+  return numMatch ? clamp(parseInt(numMatch[1], 10), 1, state.totalPages) : null;
+}
+
 function formatSpreadLabel(indices = getVisibleIndices()) {
   if (!state.totalPages || !indices.length) return '0/0';
-  if (indices.length === 1) return `${indices[0] + 1}/${state.totalPages}`;
-  return `${indices[0] + 1}-${indices[1] + 1}/${state.totalPages}`;
+  const useLabels = hasCustomPageLabels();
+  if (indices.length === 1) {
+    const p = indices[0] + 1;
+    if (!useLabels) return `${p}/${state.totalPages}`;
+    const lbl = getPageDisplayLabel(p);
+    return lbl !== String(p) ? `${lbl} (${p}/${state.totalPages})` : `${p}/${state.totalPages}`;
+  }
+  const p1 = indices[0] + 1;
+  const p2 = indices[1] + 1;
+  if (!useLabels) return `${p1}-${p2}/${state.totalPages}`;
+  const l1 = getPageDisplayLabel(p1);
+  const l2 = getPageDisplayLabel(p2);
+  if (l1 !== String(p1) || l2 !== String(p2)) {
+    return `${l1}–${l2} (${p1}-${p2}/${state.totalPages})`;
+  }
+  return `${p1}-${p2}/${state.totalPages}`;
 }
 
 /* ---------- Persistence & Server API ---------- */
@@ -631,7 +1035,13 @@ function applySavedSettings(settings) {
   updateFocusCurtainUi();
 }
 
+function markBookStateMutated() {
+  state.bookUpdatedAtMs = Math.max(Date.now(), (state.bookUpdatedAtMs || 0) + 1);
+  state.hasDirtyPersist = true;
+}
+
 function buildPersistPayload() {
+  const updatedMs = state.bookUpdatedAtMs || Date.now();
   const payload = {
     settings: {
       theme: state.theme,
@@ -675,6 +1085,7 @@ function buildPersistPayload() {
     payload.highlights = state.highlights;
     payload.marginNotes = state.marginNotes;
     payload.pinnedRefs = state.pinnedRefs;
+    payload.updatedAt = new Date(updatedMs).toISOString();
   }
   return payload;
 }
@@ -683,9 +1094,11 @@ function isLocalOnlyBookId(bookId) {
   return typeof bookId === 'string' && bookId.startsWith('blob-');
 }
 
-function flushPersistState({ keepalive = false } = {}) {
+function flushPersistState({ keepalive = false, useBeacon = false } = {}) {
   clearTimeout(state.persistTimer);
   state.persistTimer = null;
+  const hadDirty = Boolean(state.hasDirtyPersist);
+  state.hasDirtyPersist = false;
   const payload = buildPersistPayload();
   if (payload.id) {
     try {
@@ -696,6 +1109,8 @@ function flushPersistState({ keepalive = false } = {}) {
         highlights: payload.highlights,
         marginNotes: payload.marginNotes,
         pinnedRefs: payload.pinnedRefs,
+        updatedAt: payload.updatedAt,
+        updatedAtMs: state.bookUpdatedAtMs || Date.now(),
       }));
     } catch {
       // ignore storage errors
@@ -704,22 +1119,58 @@ function flushPersistState({ keepalive = false } = {}) {
   const serverPayload = isLocalOnlyBookId(payload.id)
     ? { settings: payload.settings }
     : payload;
-  if (!serverPayload.id && !hasAppliedInitialSettings) return;
-  fetch('/api/book-state', {
+  if (!serverPayload.id && !hasAppliedInitialSettings) return Promise.resolve(false);
+  if (useBeacon && typeof navigator?.sendBeacon === 'function') {
+    try {
+      const ok = navigator.sendBeacon(
+        '/api/book-state',
+        new Blob([JSON.stringify(serverPayload)], { type: 'application/json' })
+      );
+      if (ok) return Promise.resolve(true);
+    } catch {
+      // fall back to keepalive fetch
+    }
+  }
+  return fetch('/api/book-state', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(serverPayload),
     keepalive,
-  }).catch(() => {});
+  })
+    .then((res) => (res.ok ? res.json().catch(() => null) : null))
+    .then((data) => {
+      if (data?.updatedAt && payload.id === state.bookId && !hadDirty) {
+        const srvMs = Date.parse(data.updatedAt);
+        if (Number.isFinite(srvMs) && srvMs > (state.bookUpdatedAtMs || 0)) {
+          state.bookUpdatedAtMs = srvMs;
+        }
+      }
+      return true;
+    })
+    .catch(() => false);
 }
 
 function schedulePersistState() {
+  if (state.bookId && state.totalPages > 0) {
+    markBookStateMutated();
+  } else {
+    state.hasDirtyPersist = true;
+  }
   clearTimeout(state.persistTimer);
   state.persistTimer = setTimeout(() => {
     state.persistTimer = null;
     flushPersistState();
   }, 350);
 }
+
+window.__flipbookFlushOnQuit = async () => {
+  if (!state.persistTimer && !state.hasDirtyPersist) return false;
+  await Promise.race([
+    flushPersistState({ keepalive: true }),
+    new Promise((resolve) => setTimeout(resolve, 350)),
+  ]);
+  return true;
+};
 
 /* ---------- Book Sizing & PageFlip Lifecycle ---------- */
 function computeBookGeometry(forceSingle = false) {
@@ -752,6 +1203,7 @@ function computeBookGeometry(forceSingle = false) {
 }
 
 function disposeBook() {
+  pendingPageSelectionRestore.clear();
   clearTimeout(state.persistTimer);
   state.persistTimer = null;
   clearTimeout(state.zoomRerenderTimer);
@@ -787,8 +1239,13 @@ function disposeBook() {
   state.magX = null;
   state.magY = null;
   state.searchAbortId++;
+  thumbPendingQueue.length = 0;
   for (const entry of state.renderedMap.values()) {
     try { entry.renderTask?.cancel(); } catch {}
+    if (entry?.canvas) {
+      entry.canvas.width = 0;
+      entry.canvas.height = 0;
+    }
   }
   state.renderedMap.clear();
   nearbyPrefetchState.inFlight.clear();
@@ -808,6 +1265,13 @@ function disposeBook() {
     try { state.pageFlip.destroy(); } catch {}
     state.pageFlip = null;
   }
+  for (const host of [els.bookContainer, els.scrollPages, els.thumbScroller]) {
+    if (!host) continue;
+    host.querySelectorAll('canvas').forEach((c) => {
+      c.width = 0;
+      c.height = 0;
+    });
+  }
   els.bookContainer.innerHTML = '';
   els.bookShell.hidden = true;
   if (els.bookEdgeTabsLeft) els.bookEdgeTabsLeft.innerHTML = '';
@@ -823,6 +1287,7 @@ function disposeBook() {
   if (els.shortcutsModal) els.shortcutsModal.hidden = true;
   if (els.lookupModal) els.lookupModal.hidden = true;
   if (els.aboutModal) els.aboutModal.hidden = true;
+  if (els.passwordModal && !passwordDialogResolver) els.passwordModal.hidden = true;
   els.scrollViewport.hidden = true;
   document.body.classList.remove('mode-scroll');
   clearSingleFlights();
@@ -838,10 +1303,15 @@ function disposeBook() {
   state.bookId = null;
   state.bookTitle = 'FlipBook Reader';
   state.totalPages = 0;
+  state.pageAspects = [];
+  state.pageLabels = null;
   state.currentIndex = 0;
   state.pageNodes = [];
   state.bookmarks = [];
   state.stickyTabs = [];
+  state.annotationUndoStack = [];
+  state.bookUpdatedAtMs = 0;
+  state.hasDirtyPersist = false;
   state.highlights = [];
   state.marginNotes = [];
   state.savesCategory = 'all';
@@ -880,6 +1350,7 @@ function disposeBook() {
     history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
   }
   hideHighlightPopover();
+  clearSelectionOverlays();
   showBars(false);
 }
 
@@ -909,6 +1380,8 @@ function buildPageElements() {
 
 function initReaderView(startIndex = 0) {
   if (!state.pdfDoc) return;
+  pendingPageSelectionRestore.clear();
+  clearSelectionOverlays();
   if (state.scrollMode === 'scroll') {
     initScrollView(startIndex);
   } else {
@@ -956,8 +1429,6 @@ function initScrollView(startIndex = 0) {
   if (els.shortcutsModal) els.shortcutsModal.hidden = true;
   if (els.lookupModal) els.lookupModal.hidden = true;
   if (els.aboutModal) els.aboutModal.hidden = true;
-  els.scrollPages.style.setProperty('--scroll-page-w', `${sw}px`);
-  els.scrollPages.style.setProperty('--scroll-page-h', `${sh}px`);
   const frag = document.createDocumentFragment();
   for (let i = 0; i < state.pageNodes.length; i++) {
     const wrap = document.createElement('div');
@@ -967,6 +1438,7 @@ function initScrollView(startIndex = 0) {
     frag.appendChild(wrap);
   }
   els.scrollPages.appendChild(frag);
+  updateAllScrollPageWrapSizes(state.zoom);
   els.scrollViewport.hidden = false;
   els.scrollViewport.scrollLeft = 0;
 
@@ -1236,6 +1708,701 @@ function initPageFlip(startIndex = 0) {
 const textLayerEndMap = new Map();
 let textSelectionGuardWired = false;
 let prevSelectionRange = null;
+const activeSelectionPages = new Set();
+let selectionOverlayRaf = null;
+const pendingPageSelectionRestore = new Map(); // pageIdx -> { startChar, endChar, ts }
+const SELECTION_BG_HEX = '#f0d866';
+
+function getPageSelectionCharOffsets(textLayer, sel) {
+  if (!textLayer || !sel || sel.isCollapsed || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  if (range.collapsed || !range.intersectsNode(textLayer)) return null;
+
+  let totalChars = 0;
+  let startChar = null;
+  let endChar = null;
+  const walker = document.createTreeWalker(textLayer, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    if (node.parentElement?.closest?.('.endOfContent')) continue;
+    const len = node.nodeValue?.length || 0;
+    if (len === 0) continue;
+
+    let s = null;
+    let e = null;
+    if (node === range.startContainer && node === range.endContainer) {
+      s = range.startOffset;
+      e = range.endOffset;
+    } else if (node === range.startContainer) {
+      s = range.startOffset;
+      e = len;
+    } else if (node === range.endContainer) {
+      s = 0;
+      e = range.endOffset;
+    } else {
+      try {
+        if (range.comparePoint(node, 0) >= 0 && range.comparePoint(node, len) <= 0) {
+          s = 0;
+          e = len;
+        }
+      } catch {
+        // ignore invalid boundary
+      }
+    }
+    if (s !== null && e !== null && e > s) {
+      if (startChar === null) startChar = totalChars + s;
+      endChar = totalChars + e;
+    }
+    totalChars += len;
+  }
+  if (startChar === null || endChar === null || endChar <= startChar) return null;
+  return { startChar, endChar };
+}
+
+function resolveTextBoundaryAtCharOffset(textLayer, targetOffset) {
+  if (!textLayer) return null;
+  let acc = 0;
+  let lastNode = null;
+  let lastLen = 0;
+  const walker = document.createTreeWalker(textLayer, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    if (node.parentElement?.closest?.('.endOfContent')) continue;
+    const len = node.nodeValue?.length || 0;
+    if (len === 0) continue;
+    lastNode = node;
+    lastLen = len;
+    if (targetOffset <= acc + len) {
+      return { node, offset: clamp(targetOffset - acc, 0, len) };
+    }
+    acc += len;
+  }
+  return lastNode ? { node: lastNode, offset: lastLen } : null;
+}
+
+function captureSelectionBeforeZoomRerender(indices) {
+  const sel = document.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+  const now = performance.now();
+  for (const idx of indices) {
+    const tl = state.pageNodes[idx]?.querySelector('.textLayer');
+    if (!tl) continue;
+    const saved = getPageSelectionCharOffsets(tl, sel);
+    if (saved) {
+      pendingPageSelectionRestore.set(idx, { ...saved, ts: now });
+    }
+  }
+}
+
+function tryRestorePendingZoomSelection() {
+  if (pendingPageSelectionRestore.size === 0) return;
+  const now = performance.now();
+  for (const [k, rec] of pendingPageSelectionRestore.entries()) {
+    if (now - rec.ts > 4000) pendingPageSelectionRestore.delete(k);
+  }
+  if (pendingPageSelectionRestore.size === 0) return;
+
+  const ready = [];
+  for (const [pageIdx, rec] of pendingPageSelectionRestore.entries()) {
+    const token = state.renderedMap.get(pageIdx);
+    const tl = token?.textLayerDiv;
+    if (token?.textRendered && tl?.isConnected) {
+      ready.push({ pageIdx, rec, tl });
+    }
+  }
+  if (!ready.length) return;
+  ready.sort((a, b) => a.pageIdx - b.pageIdx);
+
+  const first = ready[0];
+  const last = ready[ready.length - 1];
+  const startPos = resolveTextBoundaryAtCharOffset(first.tl, first.rec.startChar);
+  const endPos = resolveTextBoundaryAtCharOffset(last.tl, last.rec.endChar);
+  if (!startPos || !endPos) return;
+
+  const sel = document.getSelection();
+  if (!sel) return;
+  try {
+    const r = document.createRange();
+    r.setStart(startPos.node, startPos.offset);
+    r.setEnd(endPos.node, endPos.offset);
+    sel.removeAllRanges();
+    sel.addRange(r);
+    for (const item of ready) {
+      if (state.renderedMap.get(item.pageIdx)?.textRendered) {
+        pendingPageSelectionRestore.delete(item.pageIdx);
+      }
+    }
+    syncSelectionOverlays();
+  } catch {
+    pendingPageSelectionRestore.clear();
+  }
+}
+
+function extractPageSelectionRects(pageNode, sel) {
+  if (!pageNode || !sel || sel.isCollapsed || !sel.rangeCount) return null;
+  const textLayer = pageNode.querySelector('.textLayer');
+  if (!textLayer) return null;
+  const boxEl = getPageSheetEl(pageNode);
+  const pr = boxEl?.getBoundingClientRect?.();
+  if (!pr || !pr.width || !pr.height) return null;
+
+  const pageW = boxEl.clientWidth || pr.width;
+  const pageH = boxEl.clientHeight || pr.height;
+  const scaleX = pr.width / pageW;
+  const scaleY = pr.height / pageH;
+  if (!Number.isFinite(scaleX) || !Number.isFinite(scaleY) || scaleX <= 0 || scaleY <= 0) return null;
+
+  const rects = [];
+  const subRange = document.createRange();
+
+  const pushNodeSlice = (node, start, end) => {
+    if (end <= start) return;
+    try {
+      subRange.setStart(node, start);
+      subRange.setEnd(node, end);
+      for (const cr of subRange.getClientRects()) {
+        if (!cr || cr.width < 0.5 || cr.height < 0.5) continue;
+        rects.push({
+          l: (cr.left - pr.left) / scaleX,
+          r: (cr.right - pr.left) / scaleX,
+          t: (cr.top - pr.top) / scaleY,
+          b: (cr.bottom - pr.top) / scaleY,
+        });
+      }
+    } catch {
+      // ignore invalid range boundaries on changing DOM
+    }
+  };
+
+  for (let i = 0; i < sel.rangeCount; i++) {
+    const range = sel.getRangeAt(i);
+    if (range.collapsed || !range.intersectsNode(textLayer)) continue;
+
+    const root = textLayer.contains(range.commonAncestorContainer)
+      ? range.commonAncestorContainer
+      : textLayer;
+
+    if (root.nodeType === Node.TEXT_NODE) {
+      if (textLayer.contains(root) && !root.parentElement?.closest?.('.endOfContent')) {
+        const len = root.nodeValue?.length || 0;
+        if (len > 0) {
+          const start = root === range.startContainer ? range.startOffset : 0;
+          const end = root === range.endContainer ? range.endOffset : len;
+          pushNodeSlice(root, start, end);
+        }
+      }
+      continue;
+    }
+
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (!textLayer.contains(node) || node.parentElement?.closest?.('.endOfContent')) continue;
+      const len = node.nodeValue?.length || 0;
+      if (len === 0) continue;
+
+      let start;
+      let end;
+      if (node === range.startContainer && node === range.endContainer) {
+        start = range.startOffset;
+        end = range.endOffset;
+      } else if (node === range.startContainer) {
+        start = range.startOffset;
+        end = len;
+      } else if (node === range.endContainer) {
+        start = 0;
+        end = range.endOffset;
+      } else {
+        try {
+          const cmpStart = range.comparePoint(node, 0);
+          const cmpEnd = range.comparePoint(node, len);
+          if (cmpStart < 0 || cmpEnd > 0) continue;
+          start = 0;
+          end = len;
+        } catch {
+          continue;
+        }
+      }
+      pushNodeSlice(node, start, end);
+    }
+  }
+
+  if (!rects.length) return null;
+  return { rects, pageW, pageH, visualScale: (scaleX + scaleY) / 2 };
+}
+
+function buildPerLineFallbackPath(lineSegs, baseR, fmt) {
+  const parts = [];
+  for (const s of lineSegs) {
+    const w = s.r - s.l;
+    const h = s.b - s.t;
+    const r = Math.min(baseR, w * 0.48, h * 0.48);
+    if (r <= 0.25) {
+      parts.push(`M${fmt(s.l)} ${fmt(s.t)} L${fmt(s.r)} ${fmt(s.t)} L${fmt(s.r)} ${fmt(s.b)} L${fmt(s.l)} ${fmt(s.b)} Z`);
+    } else {
+      parts.push(
+        `M${fmt(s.l + r)} ${fmt(s.t)}`
+        + ` L${fmt(s.r - r)} ${fmt(s.t)} A${fmt(r)} ${fmt(r)} 0 0 1 ${fmt(s.r)} ${fmt(s.t + r)}`
+        + ` L${fmt(s.r)} ${fmt(s.b - r)} A${fmt(r)} ${fmt(r)} 0 0 1 ${fmt(s.r - r)} ${fmt(s.b)}`
+        + ` L${fmt(s.l + r)} ${fmt(s.b)} A${fmt(r)} ${fmt(r)} 0 0 1 ${fmt(s.l)} ${fmt(s.b - r)}`
+        + ` L${fmt(s.l)} ${fmt(s.t + r)} A${fmt(r)} ${fmt(r)} 0 0 1 ${fmt(s.l + r)} ${fmt(s.t)} Z`
+      );
+    }
+  }
+  return parts.join(' ');
+}
+
+function buildRoundedSelectionPath(rawRects, pageW, pageH, visualScale = 1) {
+  const valid = [];
+  const invScale = 1 / Math.max(0.25, visualScale);
+  for (const r of rawRects) {
+    const l = clamp(r.l, 0, pageW);
+    const right = clamp(r.r, 0, pageW);
+    const t = clamp(r.t, 0, pageH);
+    const b = clamp(r.b, 0, pageH);
+    const w = right - l;
+    const h = b - t;
+    if (w < 0.8 * invScale || h < 1.5 * invScale || h > pageH * 0.45) continue;
+    valid.push({ l, r: right, t, b, h, cy: (t + b) / 2 });
+  }
+  if (!valid.length) return null;
+
+  valid.sort((a, b) => a.cy - b.cy || a.l - b.l);
+
+  const bands = [];
+  for (const rect of valid) {
+    let bestBand = null;
+    let bestDist = Infinity;
+    for (let i = bands.length - 1; i >= 0; i--) {
+      const band = bands[i];
+      if (rect.cy - band.coreCy > Math.max(rect.h, band.coreH) * 2.5) break;
+      const bTop = band.coreCy - band.coreH * 0.5;
+      const bBot = band.coreCy + band.coreH * 0.5;
+      const overlapY = Math.min(rect.b, bBot) - Math.max(rect.t, bTop);
+      const minH = Math.min(rect.h, band.coreH);
+      const dist = Math.abs(rect.cy - band.coreCy);
+      if (overlapY >= minH * 0.42 || dist <= Math.max(rect.h, band.coreH) * 0.42) {
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestBand = band;
+        }
+      }
+    }
+    if (bestBand) {
+      bestBand.rects.push(rect);
+      if (rect.h > bestBand.coreH * 1.15) {
+        bestBand.coreH = rect.h;
+        bestBand.coreCy = rect.cy;
+      }
+    } else {
+      bands.push({ coreCy: rect.cy, coreH: rect.h, rects: [rect] });
+    }
+  }
+
+  const lineSegs = [];
+  for (const band of bands) {
+    band.rects.sort((a, b) => a.l - b.l || a.t - b.t);
+    const merged = [];
+    for (const cur of band.rects) {
+      const prev = merged[merged.length - 1];
+      if (prev) {
+        const prevH = prev.b - prev.t;
+        const maxH = Math.max(prevH, cur.h);
+        const minH = Math.min(prevH, cur.h);
+        if (cur.l <= prev.r + maxH * 1.35 && maxH <= minH * 2.4) {
+          prev.l = Math.min(prev.l, cur.l);
+          prev.r = Math.max(prev.r, cur.r);
+          prev.t = Math.min(prev.t, cur.t);
+          prev.b = Math.max(prev.b, cur.b);
+          continue;
+        }
+      }
+      merged.push({ l: cur.l, r: cur.r, t: cur.t, b: cur.b });
+    }
+    for (const seg of merged) lineSegs.push(seg);
+  }
+  if (!lineSegs.length) return null;
+
+  const heights = lineSegs.map((s) => s.b - s.t).sort((a, b) => a - b);
+  const medianH = heights[Math.floor(heights.length / 2)] || 16;
+
+  for (const seg of lineSegs) {
+    const h = seg.b - seg.t;
+    const padX = clamp(h * 0.11, 1.1 * invScale, 2.5 * invScale);
+    const padY = clamp(h * 0.08, 0.8 * invScale, 2.0 * invScale);
+    seg.l = clamp(seg.l - padX, 0, pageW);
+    seg.r = clamp(seg.r + padX, 0, pageW);
+    seg.t = clamp(seg.t - padY, 0, pageH);
+    seg.b = clamp(seg.b + padY, 0, pageH);
+  }
+
+  lineSegs.sort((a, b) => a.t - b.t || a.l - b.l);
+  const orig = lineSegs.map((s) => ({ l: s.l, r: s.r, t: s.t, b: s.b }));
+  const edgeSnapTol = clamp(medianH * 0.12, 1.2 * invScale, 2.6 * invScale);
+  const overlapTol = 2 * invScale;
+
+  for (let i = 0; i < lineSegs.length; i++) {
+    const a = lineSegs[i];
+    const oa = orig[i];
+    const aCy = (oa.t + oa.b) / 2;
+    for (let j = i + 1; j < lineSegs.length; j++) {
+      const b = lineSegs[j];
+      const ob = orig[j];
+      const bCy = (ob.t + ob.b) / 2;
+      if (bCy <= aCy + invScale) continue;
+      const avgH = ((oa.b - oa.t) + (ob.b - ob.t)) / 2;
+      const gapY = ob.t - oa.b;
+      if (gapY > avgH * 0.72) {
+        if (gapY > avgH * 2.5) break;
+        continue;
+      }
+      if (Math.min(oa.r, ob.r) - Math.max(oa.l, ob.l) > overlapTol) {
+        if (gapY > 0) {
+          const midY = (oa.b + ob.t) / 2;
+          a.b = Math.max(a.b, midY);
+          b.t = Math.min(b.t, midY);
+        }
+        if (Math.abs(oa.l - ob.l) <= edgeSnapTol) {
+          const ml = Math.min(a.l, b.l);
+          a.l = ml;
+          b.l = ml;
+        }
+        if (Math.abs(oa.r - ob.r) <= edgeSnapTol) {
+          const mr = Math.max(a.r, b.r);
+          a.r = mr;
+          b.r = mr;
+        }
+      }
+    }
+  }
+
+  const baseR = clamp(medianH * 0.27, 3.8 * invScale, 5.5 * invScale);
+  const fmt = (n) => Number(n.toFixed(2));
+  let minL = Infinity;
+  let minT = Infinity;
+  let maxR = -Infinity;
+  let maxB = -Infinity;
+  for (const s of lineSegs) {
+    if (s.l < minL) minL = s.l;
+    if (s.t < minT) minT = s.t;
+    if (s.r > maxR) maxR = s.r;
+    if (s.b > maxB) maxB = s.b;
+  }
+  const bbox = {
+    l: Math.max(0, minL - 2 * invScale),
+    t: Math.max(0, minT - 2 * invScale),
+    r: Math.min(pageW, maxR + 2 * invScale),
+    b: Math.min(pageH, maxB + 2 * invScale),
+  };
+
+  const dedupeCoords = (arr) => {
+    arr.sort((a, b) => a - b);
+    const out = [];
+    for (const v of arr) {
+      if (!out.length || v - out[out.length - 1] > 0.05 * invScale) out.push(v);
+    }
+    return out;
+  };
+  const xs = dedupeCoords(lineSegs.flatMap((s) => [s.l, s.r]));
+  const ys = dedupeCoords(lineSegs.flatMap((s) => [s.t, s.b]));
+  const nx = xs.length - 1;
+  const ny = ys.length - 1;
+  if (nx <= 0 || ny <= 0) return null;
+  if (nx * ny > 160000) return { pathD: buildPerLineFallbackPath(lineSegs, baseR, fmt), bbox };
+
+  const snapIdx = (coords, v) => {
+    let lo = 0;
+    let hi = coords.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (coords[mid] < v) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0 && Math.abs(coords[lo - 1] - v) <= Math.abs(coords[lo] - v)) return lo - 1;
+    return lo;
+  };
+
+  const grid = Array.from({ length: ny }, () => new Uint8Array(nx));
+  for (const s of lineSegs) {
+    const x0 = snapIdx(xs, s.l);
+    const x1 = snapIdx(xs, s.r);
+    const y0 = snapIdx(ys, s.t);
+    const y1 = snapIdx(ys, s.b);
+    for (let iy = y0; iy < y1; iy++) {
+      for (let ix = x0; ix < x1; ix++) {
+        grid[iy][ix] = 1;
+      }
+    }
+  }
+
+  const outEdges = new Map();
+  const addEdge = (x0, y0, x1, y1) => {
+    const key = `${x0},${y0}`;
+    let list = outEdges.get(key);
+    if (!list) {
+      list = [];
+      outEdges.set(key, list);
+    }
+    list.push({ x0, y0, x1, y1, used: false });
+  };
+
+  for (let iy = 0; iy < ny; iy++) {
+    for (let ix = 0; ix < nx; ix++) {
+      if (!grid[iy][ix]) continue;
+      if (iy === 0 || !grid[iy - 1][ix]) addEdge(ix, iy, ix + 1, iy);
+      if (ix === nx - 1 || !grid[iy][ix + 1]) addEdge(ix + 1, iy, ix + 1, iy + 1);
+      if (iy === ny - 1 || !grid[iy + 1][ix]) addEdge(ix + 1, iy + 1, ix, iy + 1);
+      if (ix === 0 || !grid[iy][ix - 1]) addEdge(ix, iy + 1, ix, iy);
+    }
+  }
+
+  const rings = [];
+  for (const list of outEdges.values()) {
+    for (const startEdge of list) {
+      if (startEdge.used) continue;
+      const ring = [];
+      let cur = startEdge;
+      while (cur && !cur.used) {
+        cur.used = true;
+        ring.push({ x: xs[cur.x0], y: ys[cur.y0] });
+        const nextList = outEdges.get(`${cur.x1},${cur.y1}`);
+        if (!nextList) break;
+        const avail = nextList.filter((e) => !e.used);
+        if (!avail.length) break;
+        if (avail.length === 1) {
+          cur = avail[0];
+        } else {
+          const inDx = cur.x1 - cur.x0;
+          const inDy = cur.y1 - cur.y0;
+          avail.sort((a, b) => {
+            const cA = inDx * (a.y1 - a.y0) - inDy * (a.x1 - a.x0);
+            const cB = inDx * (b.y1 - b.y0) - inDy * (b.x1 - b.x0);
+            return cB - cA;
+          });
+          cur = avail[0];
+        }
+      }
+      const simple = [];
+      for (let i = 0; i < ring.length; i++) {
+        const p0 = ring[(i - 1 + ring.length) % ring.length];
+        const p1 = ring[i];
+        const p2 = ring[(i + 1) % ring.length];
+        if (
+          (Math.abs(p0.x - p1.x) < 1e-4 && Math.abs(p1.x - p2.x) < 1e-4) ||
+          (Math.abs(p0.y - p1.y) < 1e-4 && Math.abs(p1.y - p2.y) < 1e-4)
+        ) {
+          continue;
+        }
+        simple.push(p1);
+      }
+      if (simple.length >= 4) rings.push(simple);
+    }
+  }
+
+  const parts = [];
+  for (const pts of rings) {
+    const n = pts.length;
+    const radii = new Float64Array(n);
+    const dirs = [];
+    const lens = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % n];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len = Math.hypot(dx, dy);
+      lens[i] = len;
+      dirs.push(len > 1e-6 ? { x: dx / len, y: dy / len } : { x: 0, y: 0 });
+    }
+    for (let i = 0; i < n; i++) {
+      const inD = dirs[(i - 1 + n) % n];
+      const outD = dirs[i];
+      if (inD.x * outD.y - inD.y * outD.x > 0.1) radii[i] = baseR;
+    }
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const maxEdge = lens[i] * 0.96;
+      const sum = radii[i] + radii[j];
+      if (sum > maxEdge && sum > 1e-6) {
+        const s = maxEdge / sum;
+        radii[i] *= s;
+        radii[j] *= s;
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      const curr = pts[i];
+      const inD = dirs[(i - 1 + n) % n];
+      const outD = dirs[i];
+      const r = radii[i];
+      if (r <= 0.25) {
+        parts.push(`${i === 0 ? 'M' : 'L'}${fmt(curr.x)} ${fmt(curr.y)}`);
+      } else {
+        const pInX = curr.x - inD.x * r;
+        const pInY = curr.y - inD.y * r;
+        const pOutX = curr.x + outD.x * r;
+        const pOutY = curr.y + outD.y * r;
+        parts.push(`${i === 0 ? 'M' : 'L'}${fmt(pInX)} ${fmt(pInY)} A${fmt(r)} ${fmt(r)} 0 0 1 ${fmt(pOutX)} ${fmt(pOutY)}`);
+      }
+    }
+    parts.push('Z');
+  }
+  const pathD = parts.join(' ');
+  return pathD ? { pathD, bbox } : null;
+}
+
+function computePageSelectionGeometry(pageNode, sel = document.getSelection()) {
+  const extracted = extractPageSelectionRects(pageNode, sel);
+  if (!extracted) return null;
+  const built = buildRoundedSelectionPath(
+    extracted.rects,
+    extracted.pageW,
+    extracted.pageH,
+    extracted.visualScale
+  );
+  if (!built || !built.pathD) return null;
+  return { pathD: built.pathD, bbox: built.bbox, viewW: extracted.pageW, viewH: extracted.pageH };
+}
+
+function ensureSelectionCanvas(selLayer) {
+  if (selLayer._selCanvas && selLayer._selCanvas.parentElement === selLayer) {
+    return selLayer._selCanvas;
+  }
+  const canvas = document.createElement('canvas');
+  canvas.className = 'fb-sel-canvas';
+  selLayer.innerHTML = '';
+  selLayer.appendChild(canvas);
+  selLayer._selCanvas = canvas;
+  return canvas;
+}
+
+function renderSelectionOverlayOnPage(idx, geom) {
+  const node = state.pageNodes[idx];
+  const selLayer = node?.querySelector('.fb-selection-layer');
+  if (!selLayer) return;
+  if (!geom || !geom.pathD || geom.viewW <= 0 || geom.viewH <= 0) {
+    if (selLayer._selCanvas) {
+      selLayer._selCanvas.width = 0;
+      selLayer._selCanvas.height = 0;
+    }
+    selLayer.hidden = true;
+    activeSelectionPages.delete(idx);
+    return;
+  }
+
+  const bx = geom.bbox ? geom.bbox.l : 0;
+  const by = geom.bbox ? geom.bbox.t : 0;
+  const bw = geom.bbox ? Math.max(1, geom.bbox.r - geom.bbox.l) : geom.viewW;
+  const bh = geom.bbox ? Math.max(1, geom.bbox.b - geom.bbox.t) : geom.viewH;
+
+  const srcCanvas = node.querySelector('canvas.fb-canvas') || node.querySelector('canvas.fb-thumb-preview');
+  const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1.5), 2.5);
+  const srcRatioX = srcCanvas && srcCanvas.width > 0 ? srcCanvas.width / geom.viewW : dpr;
+  const srcRatioY = srcCanvas && srcCanvas.height > 0 ? srcCanvas.height / geom.viewH : dpr;
+  const rawW = Math.max(2, Math.round(bw * srcRatioX));
+  const rawH = Math.max(2, Math.round(bh * srcRatioY));
+  const cap = Math.min(1, 2048 / Math.max(rawW, rawH));
+  const targetW = Math.max(2, Math.round(rawW * cap));
+  const targetH = Math.max(2, Math.round(rawH * cap));
+
+  const selCanvas = ensureSelectionCanvas(selLayer);
+  selCanvas.style.left = `${(bx / geom.viewW) * 100}%`;
+  selCanvas.style.top = `${(by / geom.viewH) * 100}%`;
+  selCanvas.style.width = `${(bw / geom.viewW) * 100}%`;
+  selCanvas.style.height = `${(bh / geom.viewH) * 100}%`;
+
+  if (selCanvas.width !== targetW || selCanvas.height !== targetH) {
+    selCanvas.width = targetW;
+    selCanvas.height = targetH;
+  }
+  const ctx = selCanvas.getContext('2d');
+  if (!ctx) return;
+
+  ctx.clearRect(0, 0, targetW, targetH);
+  ctx.save();
+  ctx.scale(targetW / bw, targetH / bh);
+  ctx.translate(-bx, -by);
+  const path = new Path2D(geom.pathD);
+  ctx.clip(path, 'evenodd');
+  ctx.fillStyle = SELECTION_BG_HEX;
+  ctx.fillRect(bx, by, bw, bh);
+
+  if (srcCanvas && srcCanvas.width > 0 && srcCanvas.height > 0) {
+    const sx = Math.max(0, Math.floor((bx / geom.viewW) * srcCanvas.width) - 1);
+    const sy = Math.max(0, Math.floor((by / geom.viewH) * srcCanvas.height) - 1);
+    const sx2 = Math.min(srcCanvas.width, Math.ceil(((bx + bw) / geom.viewW) * srcCanvas.width) + 1);
+    const sy2 = Math.min(srcCanvas.height, Math.ceil(((by + bh) / geom.viewH) * srcCanvas.height) + 1);
+    const sw = sx2 - sx;
+    const sh = sy2 - sy;
+    if (sw > 0 && sh > 0) {
+      const dx = (sx / srcCanvas.width) * geom.viewW;
+      const dy = (sy / srcCanvas.height) * geom.viewH;
+      const dw = (sw / srcCanvas.width) * geom.viewW;
+      const dh = (sh / srcCanvas.height) * geom.viewH;
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.drawImage(srcCanvas, sx, sy, sw, sh, dx, dy, dw, dh);
+    }
+  }
+  ctx.restore();
+
+  selLayer.hidden = false;
+  activeSelectionPages.add(idx);
+}
+
+function clearSelectionOverlays() {
+  if (selectionOverlayRaf) {
+    cancelAnimationFrame(selectionOverlayRaf);
+    selectionOverlayRaf = null;
+  }
+  for (const idx of Array.from(activeSelectionPages)) {
+    renderSelectionOverlayOnPage(idx, null);
+  }
+  activeSelectionPages.clear();
+}
+
+function syncSelectionOverlays() {
+  selectionOverlayRaf = null;
+  const sel = document.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+    if (pendingPageSelectionRestore.size > 0) return;
+    clearSelectionOverlays();
+    return;
+  }
+
+  const intersected = new Set();
+  for (let i = 0; i < sel.rangeCount; i++) {
+    const r = sel.getRangeAt(i);
+    if (r.collapsed) continue;
+    for (const [idx, token] of state.renderedMap.entries()) {
+      const pageNode = state.pageNodes[idx];
+      const tl = token?.textLayerDiv || pageNode?.querySelector('.textLayer');
+      if (tl && tl.isConnected && r.intersectsNode(tl)) {
+        intersected.add(idx);
+      }
+    }
+  }
+
+  for (const prevIdx of Array.from(activeSelectionPages)) {
+    if (!intersected.has(prevIdx)) {
+      renderSelectionOverlayOnPage(prevIdx, null);
+    }
+  }
+
+  for (const idx of intersected) {
+    const token = state.renderedMap.get(idx);
+    // While a zoom re-render is replacing a stale-size textLayer, keep the stretched overlay intact until ready
+    if (token?.renderingPromise && !token.textLayerDiv) continue;
+    const pageNode = state.pageNodes[idx];
+    const geom = computePageSelectionGeometry(pageNode, sel);
+    renderSelectionOverlayOnPage(idx, geom);
+  }
+}
+
+function scheduleSelectionOverlaySync() {
+  const sel = document.getSelection();
+  if ((!sel || sel.isCollapsed || !sel.rangeCount) && activeSelectionPages.size === 0) return;
+  if (selectionOverlayRaf) return;
+  selectionOverlayRaf = requestAnimationFrame(syncSelectionOverlays);
+}
 
 function pruneDisconnectedTextLayers() {
   for (const div of textLayerEndMap.keys()) {
@@ -1267,6 +2434,7 @@ function wireGlobalTextLayerSelectionGuard() {
 
   document.addEventListener('pointerdown', () => {
     isPointerDown = true;
+    pendingPageSelectionRestore.clear();
   });
   document.addEventListener('pointerup', () => {
     isPointerDown = false;
@@ -1286,6 +2454,7 @@ function wireGlobalTextLayerSelectionGuard() {
     const selection = document.getSelection();
     if (!selection || selection.rangeCount === 0) {
       if (!isPointerDown) resetAllTextLayersSelecting();
+      syncSelectionOverlays();
       if (state.magEnabled) scheduleMagnifierRedraw();
       return;
     }
@@ -1336,6 +2505,7 @@ function wireGlobalTextLayerSelectionGuard() {
     } catch {
       prevSelectionRange = null;
     }
+    syncSelectionOverlays();
     if (state.magEnabled) scheduleMagnifierRedraw();
   });
 }
@@ -1408,6 +2578,8 @@ async function ensureTextLayerForToken(idx, token) {
       token.textRendered = true;
       registerTextLayerForSelection(token.textLayerDiv);
       paintSearchHighlightsOnPage(idx);
+      tryRestorePendingZoomSelection();
+      scheduleSelectionOverlaySync();
     } catch {
       // ignore cancelled/aborted text layer
     } finally {
@@ -1415,6 +2587,120 @@ async function ensureTextLayerForToken(idx, token) {
     }
   })();
   return token.textPromise;
+}
+
+const flipBookLinkService = {
+  externalLinkEnabled: true,
+  isInPresentationMode: false,
+  get pagesCount() {
+    return state.totalPages || 0;
+  },
+  get page() {
+    return (state.currentIndex || 0) + 1;
+  },
+  set page(val) {
+    const p = resolvePageQueryToNumber(String(val));
+    if (p) jumpToPage(p, false, { recordHistory: true, reason: 'link' });
+  },
+  addLinkAttributes(link, url, _newWindow = false) {
+    if (!url || typeof url !== 'string') return;
+    let safeUrl = null;
+    try {
+      const parsed = new URL(url, 'https://example.invalid');
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:') {
+        safeUrl = url;
+      }
+    } catch {
+      safeUrl = null;
+    }
+    if (!safeUrl) {
+      link.href = '#';
+      link.onclick = (e) => {
+        e.preventDefault();
+        return false;
+      };
+      return;
+    }
+    link.href = safeUrl;
+    link.title = safeUrl;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer nofollow';
+  },
+  getDestinationHash(_dest) {
+    return '#';
+  },
+  getAnchorUrl(hash) {
+    return hash || '#';
+  },
+  async goToDestination(dest) {
+    const doc = state.pdfDoc;
+    if (!doc || !dest) return;
+    try {
+      let explicitDest = dest;
+      if (typeof dest === 'string') {
+        explicitDest = await doc.getDestination(dest);
+      } else if (typeof dest?.then === 'function') {
+        explicitDest = await dest;
+      }
+      if (!Array.isArray(explicitDest) || !explicitDest.length) return;
+      const [destRef] = explicitDest;
+      let pageNumber = null;
+      if (destRef && typeof destRef === 'object') {
+        const cached = typeof doc.cachedPageNumber === 'function' ? doc.cachedPageNumber(destRef) : null;
+        pageNumber = cached || ((await doc.getPageIndex(destRef)) + 1);
+      } else if (Number.isInteger(destRef)) {
+        pageNumber = destRef + 1;
+      }
+      if (state.pdfDoc !== doc || !Number.isInteger(pageNumber) || pageNumber < 1 || pageNumber > state.totalPages) {
+        return;
+      }
+      jumpToPage(pageNumber, false, { recordHistory: true, reason: 'link' });
+    } catch {
+      // ignore unresolvable PDF destination
+    }
+  },
+  goToPage(val) {
+    const p = resolvePageQueryToNumber(String(val));
+    if (p) jumpToPage(p, false, { recordHistory: true, reason: 'link' });
+  },
+};
+
+async function ensureAnnotationLayerForToken(idx, token) {
+  if (!token || token.annRendered || token.annPromise) return token?.annPromise || null;
+  if (!token.pdfPage || !token.annLayerDiv || !token.cssVp || state.renderedMap.get(idx) !== token) return null;
+  if (typeof pdfjsLib.AnnotationLayer !== 'function') return null;
+  token.annPromise = (async () => {
+    try {
+      const allAnnots = await token.pdfPage.getAnnotations({ intent: 'display' });
+      if (state.renderedMap.get(idx) !== token || !token.annLayerDiv.isConnected) return;
+      const links = Array.isArray(allAnnots)
+        ? allAnnots.filter((a) => a && (a.subtype === 'Link' || a.annotationType === 2))
+        : [];
+      if (!links.length) {
+        token.annRendered = true;
+        return;
+      }
+      token.annLayerDiv.innerHTML = '';
+      const layer = new pdfjsLib.AnnotationLayer({
+        div: token.annLayerDiv,
+        page: token.pdfPage,
+        viewport: token.cssVp.clone({ dontFlip: true }),
+      });
+      await layer.render({
+        annotations: links,
+        linkService: flipBookLinkService,
+        renderForms: false,
+        enableScripting: false,
+      });
+      if (state.renderedMap.get(idx) !== token) return;
+      token.annRendered = true;
+    } catch {
+      // ignore cancelled/failed annotation render
+    } finally {
+      token.annPromise = null;
+    }
+  })();
+  return token.annPromise;
 }
 
 function computePageRenderMetrics() {
@@ -1454,10 +2740,13 @@ async function renderPageNode(idx, { withText = true } = {}) {
       await existing.renderingPromise;
     }
     if (state.renderedMap.get(idx) === existing && inner.querySelector('canvas.fb-canvas')) {
+      if (!existing.annRendered) ensureAnnotationLayerForToken(idx, existing);
       if (withText && !existing.textRendered) {
         await ensureTextLayerForToken(idx, existing);
       } else {
+        pendingPageSelectionRestore.delete(idx);
         paintSearchHighlightsOnPage(idx);
+        scheduleSelectionOverlaySync();
       }
       return;
     }
@@ -1476,6 +2765,9 @@ async function renderPageNode(idx, { withText = true } = {}) {
     textLayerDiv: null,
     textRendered: false,
     textPromise: null,
+    annLayerDiv: null,
+    annRendered: false,
+    annPromise: null,
   };
   state.renderedMap.set(idx, token);
   attachThumbPreviewWhileLoading(inner, idx);
@@ -1486,7 +2778,19 @@ async function renderPageNode(idx, { withText = true } = {}) {
       if (state.renderedMap.get(idx) !== token) return;
 
       const rawVp = pdfPage.getViewport({ scale: 1 });
-      const cssScale = sw / rawVp.width;
+      const rawAspect = rawVp.width / Math.max(1, rawVp.height);
+      state.pageAspects[idx] = rawAspect;
+
+      let sheetMetrics;
+      if (state.scrollMode === 'scroll') {
+        syncScrollPageWrapAspect(idx, rawAspect);
+        const dims = getScrollPageDimensions(idx, state.committedZoom || state.zoom || 1);
+        sheetMetrics = { w: dims.w, h: dims.h, left: 0, top: 0, isFitted: false };
+      } else {
+        sheetMetrics = getFittedPageMetrics(idx, sw, sh);
+      }
+
+      const cssScale = sheetMetrics.w / Math.max(1, rawVp.width);
       const cssVp = pdfPage.getViewport({ scale: cssScale });
       const renderVp = pdfPage.getViewport({ scale: cssScale * pixelScale });
 
@@ -1504,9 +2808,23 @@ async function renderPageNode(idx, { withText = true } = {}) {
       await renderTask.promise;
       if (state.renderedMap.get(idx) !== token) return;
 
+      const sheetDiv = document.createElement('div');
+      sheetDiv.className = `fb-page-sheet${sheetMetrics.isFitted ? ' is-fitted' : ''}`;
+      sheetDiv.style.setProperty('--scale-factor', String(cssVp.scale));
+      if (sheetMetrics.isFitted) {
+        sheetDiv.style.left = `${sheetMetrics.left}px`;
+        sheetDiv.style.top = `${sheetMetrics.top}px`;
+        sheetDiv.style.width = `${sheetMetrics.w}px`;
+        sheetDiv.style.height = `${sheetMetrics.h}px`;
+      }
+
       const textLayerDiv = document.createElement('div');
       textLayerDiv.className = 'textLayer';
       textLayerDiv.style.setProperty('--scale-factor', String(cssVp.scale));
+
+      const annLayerDiv = document.createElement('div');
+      annLayerDiv.className = 'annotationLayer';
+      annLayerDiv.style.setProperty('--scale-factor', String(cssVp.scale));
 
       const userHlLayer = document.createElement('div');
       userHlLayer.className = 'fb-user-highlights';
@@ -1514,15 +2832,32 @@ async function renderPageNode(idx, { withText = true } = {}) {
       const hlLayer = document.createElement('div');
       hlLayer.className = 'fb-search-highlights';
 
+      const selLayer = document.createElement('div');
+      selLayer.className = 'fb-selection-layer';
+      selLayer.setAttribute('aria-hidden', 'true');
+      selLayer.hidden = true;
+
       const marginLayer = document.createElement('div');
       marginLayer.className = 'fb-margin-notes';
 
+      const oldTextLayer = inner.querySelector('.textLayer');
+      if (oldTextLayer) {
+        const saved = getPageSelectionCharOffsets(oldTextLayer, document.getSelection());
+        if (saved) {
+          pendingPageSelectionRestore.set(idx, { ...saved, ts: performance.now() });
+        }
+      }
+
+      sheetDiv.appendChild(canvas);
+      sheetDiv.appendChild(userHlLayer);
+      sheetDiv.appendChild(hlLayer);
+      sheetDiv.appendChild(selLayer);
+      sheetDiv.appendChild(textLayerDiv);
+      sheetDiv.appendChild(annLayerDiv);
+      sheetDiv.appendChild(marginLayer);
+
       inner.innerHTML = '';
-      inner.appendChild(canvas);
-      inner.appendChild(userHlLayer);
-      inner.appendChild(hlLayer);
-      inner.appendChild(textLayerDiv);
-      inner.appendChild(marginLayer);
+      inner.appendChild(sheetDiv);
       paintUserHighlightsOnPage(idx);
       paintMarginNotesOnPage(idx);
       state.pageFlip?.refreshPendingSnapshots?.();
@@ -1539,7 +2874,9 @@ async function renderPageNode(idx, { withText = true } = {}) {
       token.pdfPage = pdfPage;
       token.cssVp = cssVp;
       token.textLayerDiv = textLayerDiv;
+      token.annLayerDiv = annLayerDiv;
 
+      ensureAnnotationLayerForToken(idx, token);
       if (withText) {
         await ensureTextLayerForToken(idx, token);
       }
@@ -1979,6 +3316,7 @@ function paintSingleStackTopCard(pageIdx, { force = false } = {}) {
     appendMiniPageOverlays(els.scsTopCard, pageIdx, { tinyStack: true });
     return;
   }
+  const hadMiniForPage = singleStackMeta.renderedIdx === pageIdx && Boolean(els.scsTopCard.querySelector('canvas.scs-mini-canvas'));
   singleStackMeta.renderedIdx = pageIdx;
   const token = ++singleStackMeta.renderToken;
 
@@ -1990,8 +3328,10 @@ function paintSingleStackTopCard(pageIdx, { force = false } = {}) {
     return;
   }
 
-  els.scsTopCard.innerHTML = `<div class="fb-page-num-placeholder">${pageIdx + 1}</div>`;
-  appendMiniPageOverlays(els.scsTopCard, pageIdx, { tinyStack: true });
+  if (!hadMiniForPage) {
+    els.scsTopCard.innerHTML = `<div class="fb-page-num-placeholder">${pageIdx + 1}</div>`;
+    appendMiniPageOverlays(els.scsTopCard, pageIdx, { tinyStack: true });
+  }
   state.pdfDoc.getPage(pageIdx + 1).then((pdfPage) => {
     if (singleStackMeta.renderToken !== token || singleStackMeta.renderedIdx !== pageIdx) return null;
     const rawVp = pdfPage.getViewport({ scale: 1 });
@@ -2397,7 +3737,7 @@ function updateNavBackUi() {
   if (!visible) return;
   const top = state.navHistory[count - 1];
   if (els.navBackLabel) {
-    els.navBackLabel.textContent = `Back to p. ${top.page}`;
+    els.navBackLabel.textContent = `Back to p. ${formatPageRef(top.page)}`;
   }
   if (els.navBackCount) {
     els.navBackCount.hidden = count <= 1;
@@ -2499,6 +3839,8 @@ function getSnappedPanCoords() {
 
 function commitZoomLayout() {
   if (!state.pdfDoc) return;
+  const visIndices = getVisibleIndices();
+  captureSelectionBeforeZoomRerender(visIndices);
   state.committedZoom = state.zoom;
   const sw = Math.max(120, Math.round(state.pageW * state.committedZoom));
   const sh = Math.max(160, Math.round(state.pageH * state.committedZoom));
@@ -2521,10 +3863,11 @@ function commitZoomLayout() {
   updateSingleCollectedStack();
   renderBookEdgeTabs();
 
-  for (const idx of getVisibleIndices()) {
+  for (const idx of visIndices) {
     renderPageNode(idx);
   }
   queueNearbyRenders(state.currentIndex, state.committedZoom >= 2.0 ? 1 : (state.committedZoom > 1.2 ? 2 : 4));
+  scheduleSelectionOverlaySync();
 }
 
 function applyZoomTransform(rerender = true, immediate = false) {
@@ -2632,29 +3975,31 @@ function setZoom(nextZoom, immediate = false, anchor = null) {
 
       const commitScroll = (info = null) => {
         const snapInfo = info || state.scrollPinchPreview || measureScrollAnchor();
+        const visScroll = getVisibleScrollIndices();
+        captureSelectionBeforeZoomRerender(visScroll);
         state.scrollPinchPreview = null;
         els.scrollPages.style.transform = '';
         sv.classList.remove('is-pinch-locked');
 
         const sw = Math.max(120, Math.round(state.pageW * state.zoom));
-        const sh = Math.max(160, Math.round(state.pageH * state.zoom));
-        els.scrollPages.style.setProperty('--scroll-page-w', `${sw}px`);
-        els.scrollPages.style.setProperty('--scroll-page-h', `${sh}px`);
+        updateAllScrollPageWrapSizes(state.zoom);
         syncStickyTabScale(sw);
 
         state.programmaticScrollUntil = performance.now() + 220;
         const wrapOff = getScrollWrapOffset(snapInfo.anchorWrap);
-        sv.scrollLeft = Math.max(0, wrapOff.left + snapInfo.relX * sw - snapInfo.vpX);
-        sv.scrollTop = Math.max(0, wrapOff.top + snapInfo.relY * sh - snapInfo.vpY);
+        const anchorW = snapInfo.anchorWrap.offsetWidth || sw;
+        const anchorH = snapInfo.anchorWrap.offsetHeight || Math.max(160, Math.round(state.pageH * state.zoom));
+        sv.scrollLeft = Math.max(0, wrapOff.left + snapInfo.relX * anchorW - snapInfo.vpX);
+        sv.scrollTop = Math.max(0, wrapOff.top + snapInfo.relY * anchorH - snapInfo.vpY);
         state.autoScrollPosY = sv.scrollTop;
         state.committedZoom = state.zoom;
 
-        const visScroll = getVisibleScrollIndices();
         for (const i of visScroll) renderPageNode(i);
         queueNearbyRenders(state.currentIndex, state.committedZoom >= 2.0 ? 1 : (state.committedZoom > 1.2 ? 2 : 3));
         syncEdgeTabsViewportBounds();
         if (state.curtainEnabled) positionFocusCurtain();
         if (state.magEnabled) scheduleMagnifierRedraw();
+        scheduleSelectionOverlaySync();
       };
 
       clearTimeout(state.zoomRerenderTimer);
@@ -2747,7 +4092,7 @@ function buildThumbnailsStrip() {
     const item = document.createElement('button');
     item.className = 'thumb-item';
     item.dataset.pageIndex = String(i);
-    item.innerHTML = `<div class="thumb-canvas-box"><canvas width="72" height="96"></canvas></div><span class="thumb-num">${i + 1}</span>`;
+    item.innerHTML = `<div class="thumb-canvas-box"><canvas width="72" height="96"></canvas></div><span class="thumb-num">${escapeHtml(getPageDisplayLabel(i + 1))}</span>`;
     item.addEventListener('click', () => {
       jumpToPage(i + 1, false);
     });
@@ -2782,8 +4127,9 @@ function pumpThumbnailQueue() {
     if (!job || !job.canvas?.isConnected || state.pdfDoc !== job.doc) continue;
     thumbActiveCount++;
     (async () => {
+      let page = null;
       try {
-        const page = await job.doc.getPage(job.idx + 1);
+        page = await job.doc.getPage(job.idx + 1);
         if (state.pdfDoc !== job.doc || !job.canvas.isConnected) return;
         const vp1 = page.getViewport({ scale: 1 });
         const scale = Math.min(130 / vp1.width, 180 / vp1.height);
@@ -2797,6 +4143,9 @@ function pumpThumbnailQueue() {
       } catch {
         // ignore
       } finally {
+        if (page && !state.renderedMap.has(job.idx)) {
+          try { page.cleanup?.(); } catch {}
+        }
         thumbActiveCount = Math.max(0, thumbActiveCount - 1);
         pumpThumbnailQueue();
       }
@@ -2860,7 +4209,7 @@ async function buildOutline() {
         const btn = document.createElement('button');
         btn.className = 'toc-item';
         btn.style.paddingLeft = `${8 + depth * 14}px`;
-        btn.innerHTML = `<span>${escapeHtml(item.title || 'Untitled')}</span><span class="toc-page">${pageNum ?? ''}</span>`;
+        btn.innerHTML = `<span>${escapeHtml(item.title || 'Untitled')}</span><span class="toc-page">${pageNum ? escapeHtml(formatPageRef(pageNum)) : ''}</span>`;
         if (pageNum) {
           btn.addEventListener('click', () => jumpToPage(pageNum, false));
         }
@@ -2878,13 +4227,26 @@ async function buildOutline() {
   }
 }
 
-async function getPagePlainText(pageNum) {
-  if (state.textCache.has(pageNum)) return state.textCache.get(pageNum);
-  const page = await state.pdfDoc.getPage(pageNum);
-  const tc = await page.getTextContent();
-  const str = tc.items.map((it) => it.str + (it.hasEOL ? '\n' : ' ')).join('').replace(/[ \t]+/g, ' ').trim();
-  state.textCache.set(pageNum, str);
-  return str;
+async function getPagePlainText(pageNum, docOverride = null) {
+  const doc = docOverride || state.pdfDoc;
+  if (!doc) return '';
+  if (doc === state.pdfDoc && state.textCache.has(pageNum)) {
+    return state.textCache.get(pageNum);
+  }
+  let page = null;
+  try {
+    page = await doc.getPage(pageNum);
+    const tc = await page.getTextContent();
+    const str = tc.items.map((it) => it.str + (it.hasEOL ? '\n' : ' ')).join('').replace(/[ \t]+/g, ' ').trim();
+    if (doc === state.pdfDoc) {
+      state.textCache.set(pageNum, str);
+    }
+    return str;
+  } finally {
+    if (page && !state.renderedMap.has(pageNum - 1)) {
+      try { page.cleanup?.(); } catch {}
+    }
+  }
 }
 
 function buildHighlightedSnippetHtml(rawSnippet, query) {
@@ -2907,6 +4269,9 @@ function buildHighlightedSnippetHtml(rawSnippet, query) {
   return out;
 }
 
+const SEARCH_BATCH_SIZE = 6;
+const MAX_SEARCH_DOM_HITS = 250;
+
 async function runSearch(query) {
   const q = query.trim();
   state.searchQuery = q;
@@ -2924,49 +4289,70 @@ async function runSearch(query) {
     return;
   }
 
+  const totalPages = state.totalPages;
   const lowerQ = q.toLowerCase();
   let matchPages = 0;
-  els.searchStatus.textContent = `Searching 0 / ${state.totalPages} pages…`;
+  let renderedHits = 0;
+  els.searchStatus.textContent = `Searching 0 / ${totalPages} pages…`;
 
-  for (let p = 1; p <= state.totalPages; p++) {
+  for (let batchStart = 1; batchStart <= totalPages; batchStart += SEARCH_BATCH_SIZE) {
     if (abortId !== state.searchAbortId || state.pdfDoc !== doc) return;
-    if (p % 12 === 0 || p === state.totalPages) {
-      els.searchStatus.textContent = `Searching ${p} / ${state.totalPages} pages (${matchPages} matches)…`;
+    const batchEnd = Math.min(totalPages, batchStart + SEARCH_BATCH_SIZE - 1);
+    const batchPages = [];
+    for (let p = batchStart; p <= batchEnd; p++) batchPages.push(p);
+
+    const texts = await Promise.all(
+      batchPages.map((p) => getPagePlainText(p, doc).catch(() => '')),
+    );
+    if (abortId !== state.searchAbortId || state.pdfDoc !== doc) return;
+
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < batchPages.length; i++) {
+      const p = batchPages[i];
+      const txt = texts[i];
+      if (!txt) continue;
+      const low = txt.toLowerCase();
+      const pos = low.indexOf(lowerQ);
+      if (pos !== -1) {
+        matchPages++;
+        if (renderedHits < MAX_SEARCH_DOM_HITS) {
+          renderedHits++;
+          const start = Math.max(0, pos - 42);
+          const end = Math.min(txt.length, pos + q.length + 68);
+          const rawSnippet = (start > 0 ? '…' : '') + txt.slice(start, end) + (end < txt.length ? '…' : '');
+          const hitBtn = document.createElement('button');
+          hitBtn.type = 'button';
+          hitBtn.className = 'search-hit';
+          hitBtn.innerHTML = `
+            <div class="search-hit-page">Page ${escapeHtml(formatPageRef(p))}</div>
+            <div class="search-hit-snippet">${buildHighlightedSnippetHtml(rawSnippet, q)}</div>
+          `;
+          hitBtn.addEventListener('click', () => {
+            jumpToPage(p, false);
+            setTimeout(() => paintSearchHighlightsOnPage(p - 1), 60);
+          });
+          frag.appendChild(hitBtn);
+        }
+      }
+    }
+    if (frag.childNodes.length) {
+      els.searchResults.appendChild(frag);
+    }
+
+    if (batchEnd === totalPages || batchEnd % (SEARCH_BATCH_SIZE * 2) === 0) {
+      els.searchStatus.textContent = `Searching ${batchEnd} / ${totalPages} pages (${matchPages} matches)…`;
       await new Promise((r) => setTimeout(r, 0));
-    }
-
-    let txt = '';
-    try {
-      txt = await getPagePlainText(p);
-    } catch {
-      continue;
-    }
-    if (abortId !== state.searchAbortId || state.pdfDoc !== doc) return;
-    const low = txt.toLowerCase();
-    const pos = low.indexOf(lowerQ);
-    if (pos !== -1) {
-      matchPages++;
-      const start = Math.max(0, pos - 42);
-      const end = Math.min(txt.length, pos + q.length + 68);
-      const rawSnippet = (start > 0 ? '…' : '') + txt.slice(start, end) + (end < txt.length ? '…' : '');
-      const hitBtn = document.createElement('button');
-      hitBtn.className = 'search-hit';
-      hitBtn.innerHTML = `
-        <div class="search-hit-page">Page ${p}</div>
-        <div class="search-hit-snippet">${buildHighlightedSnippetHtml(rawSnippet, q)}</div>
-      `;
-      hitBtn.addEventListener('click', () => {
-        jumpToPage(p, false);
-        setTimeout(() => paintSearchHighlightsOnPage(p - 1), 60);
-      });
-      els.searchResults.appendChild(hitBtn);
     }
   }
 
   if (abortId !== state.searchAbortId || state.pdfDoc !== doc) return;
-  els.searchStatus.textContent = matchPages
-    ? `Found ${matchPages} page${matchPages === 1 ? '' : 's'} matching "${q}"`
-    : `No matches found for "${q}"`;
+  if (!matchPages) {
+    els.searchStatus.textContent = `No matches found for "${q}"`;
+  } else if (matchPages > MAX_SEARCH_DOM_HITS) {
+    els.searchStatus.textContent = `Found ${matchPages} pages matching "${q}" (showing first ${MAX_SEARCH_DOM_HITS})`;
+  } else {
+    els.searchStatus.textContent = `Found ${matchPages} page${matchPages === 1 ? '' : 's'} matching "${q}"`;
+  }
 
   const visOnEnd = state.scrollMode === 'scroll' ? getVisibleScrollIndices() : getVisibleIndices();
   for (const idx of visOnEnd) {
@@ -2985,8 +4371,8 @@ function paintSearchHighlightsOnPage(idx) {
   const q = state.searchQuery.trim().toLowerCase();
   if (!q) return;
 
-  const pageRect = node.getBoundingClientRect();
-  if (!pageRect.width || !pageRect.height) return;
+  const pageRect = getPageBoxRect(node);
+  if (!pageRect || !pageRect.width || !pageRect.height) return;
 
   // Build normalized concatenated text stream across TextLayer text nodes so split spans match accurately
   const segments = [];
@@ -3705,7 +5091,9 @@ async function performLookUpText(rawText, clientX, clientY) {
   if (els.lookupTranslateLink) {
     els.lookupTranslateLink.href = `https://translate.google.com/?sl=auto&tl=en&text=${encodeURIComponent(clean.slice(0, 800))}`;
   }
+  captureModalOpener(els.lookupModal);
   els.lookupModal.hidden = false;
+  focusModalOnOpen(els.lookupModal, els.btnCloseLookup);
   try {
     const resp = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word.toLowerCase())}`);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -3765,16 +5153,17 @@ function openPageContextMenu(clientX, clientY, pageNum, coords = null) {
   state.ctxActionText = actionText;
   state.ctxActionCoords = { x: clientX, y: clientY };
 
-  if (els.ctxPageHeading) els.ctxPageHeading.textContent = `Page ${p}`;
+  const pRef = formatPageRef(p);
+  if (els.ctxPageHeading) els.ctxPageHeading.textContent = `Page ${pRef}`;
   if (els.ctxPinPageLabel) {
-    els.ctxPinPageLabel.textContent = existingPin ? `Unpin Page ${p} Card` : `Pin Page ${p} as Reference`;
+    els.ctxPinPageLabel.textContent = existingPin ? `Unpin Page ${pRef} Card` : `Pin Page ${pRef} as Reference`;
   }
   if (els.ctxStickyTabLabel) {
     els.ctxStickyTabLabel.textContent = existingTab ? `Edit Tab "${existingTab.label}"…` : 'Add Sticky Tab…';
   }
   if (els.ctxStickyRemove) els.ctxStickyRemove.hidden = !existingTab;
   if (els.ctxBookmarkLabel) {
-    els.ctxBookmarkLabel.textContent = isBm ? `Remove Bookmark (p. ${p})` : `Bookmark Page ${p}`;
+    els.ctxBookmarkLabel.textContent = isBm ? `Remove Bookmark (p. ${pRef})` : `Bookmark Page ${pRef}`;
   }
 
   const labelPreview = formatMenuSnippet(actionText);
@@ -3811,10 +5200,18 @@ function saveStickyTabFromPopover() {
 }
 
 function removeStickyTabForPage(page) {
+  const existing = state.stickyTabs.find((t) => t.page === page);
+  if (!existing) return;
+  pushAnnotationUndoSnapshot(`Sticky tab "${existing.label}"`);
   state.stickyTabs = state.stickyTabs.filter((t) => t.page !== page);
   closeStickyTabPopover();
   updateBookmarkUi();
   schedulePersistState();
+  showToast(`Removed sticky tab "${existing.label}"`, {
+    durationMs: 4200,
+    actionLabel: 'Undo',
+    onAction: undoLastAnnotationChange,
+  });
 }
 
 function updateBookmarkUi() {
@@ -3826,7 +5223,13 @@ function toggleBookmarkCurrent() {
   if (!state.totalPages) return;
   const primary = (getVisibleIndices()[0] ?? 0) + 1;
   if (state.bookmarks.includes(primary)) {
+    pushAnnotationUndoSnapshot(`Bookmark p. ${primary}`);
     state.bookmarks = state.bookmarks.filter((p) => p !== primary);
+    showToast(`Removed bookmark on Page ${primary}`, {
+      durationMs: 4200,
+      actionLabel: 'Undo',
+      onAction: undoLastAnnotationChange,
+    });
   } else {
     state.bookmarks.push(primary);
   }
@@ -3889,49 +5292,57 @@ const MARGIN_NOTE_COLORS = ['yellow', 'blue', 'mint', 'coral', 'violet'];
 const snipThumbCache = new Map(); // `${page}:${l},${t},${w},${h}` -> HTMLCanvasElement
 
 async function renderPdfRegionToCanvas(pageNum, cropRect = null, targetCssW = 340, scaleMult = 3) {
-  if (!state.pdfDoc || !Number.isInteger(pageNum) || pageNum < 1 || pageNum > state.totalPages) {
+  const doc = state.pdfDoc;
+  if (!doc || !Number.isInteger(pageNum) || pageNum < 1 || pageNum > state.totalPages) {
     return null;
   }
-  const pdfPage = await state.pdfDoc.getPage(pageNum);
-  const vp1 = pdfPage.getViewport({ scale: 1 });
-  const baseW = Math.max(240, targetCssW || 340);
-  const scale = clamp((baseW * scaleMult) / Math.max(1, vp1.width), 1.5, 4.5);
+  let pdfPage = null;
+  try {
+    pdfPage = await doc.getPage(pageNum);
+    const vp1 = pdfPage.getViewport({ scale: 1 });
+    const baseW = Math.max(240, targetCssW || 340);
+    const scale = clamp((baseW * scaleMult) / Math.max(1, vp1.width), 1.5, 4.5);
 
-  if (!cropRect) {
-    const vp = pdfPage.getViewport({ scale: Math.min(scale, 3600 / Math.max(vp1.width, vp1.height)) });
+    if (!cropRect) {
+      const vp = pdfPage.getViewport({ scale: Math.min(scale, 3600 / Math.max(vp1.width, vp1.height)) });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(vp.width));
+      canvas.height = Math.max(1, Math.round(vp.height));
+      const ctx = canvas.getContext('2d', { alpha: false });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await pdfPage.render({ canvasContext: ctx, viewport: vp }).promise;
+      return canvas;
+    }
+
+    // Crop strictly to normalized percentages { l, t, w, h } at crisp HD resolution
+    const fullScale = clamp((baseW * scaleMult) / Math.max(1, vp1.width * (cropRect.w / 100)), 2.2, 6.0);
+    const maxAllowed = 4096 / Math.max(vp1.width, vp1.height);
+    const renderScale = Math.min(fullScale, maxAllowed);
+    const fullVp = pdfPage.getViewport({ scale: renderScale });
+
+    const sx = Math.max(0, Math.floor((cropRect.l / 100) * fullVp.width));
+    const sy = Math.max(0, Math.floor((cropRect.t / 100) * fullVp.height));
+    const sw = Math.max(2, Math.min(Math.round(fullVp.width) - sx, Math.round((cropRect.w / 100) * fullVp.width)));
+    const sh = Math.max(2, Math.min(Math.round(fullVp.height) - sy, Math.round((cropRect.h / 100) * fullVp.height)));
+
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(vp.width));
-    canvas.height = Math.max(1, Math.round(vp.height));
+    canvas.width = sw;
+    canvas.height = sh;
     const ctx = canvas.getContext('2d', { alpha: false });
     ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    await pdfPage.render({ canvasContext: ctx, viewport: vp }).promise;
+    ctx.fillRect(0, 0, sw, sh);
+    await pdfPage.render({
+      canvasContext: ctx,
+      viewport: fullVp,
+      transform: [1, 0, 0, 1, -sx, -sy],
+    }).promise;
     return canvas;
+  } finally {
+    if (pdfPage && !state.renderedMap.has(pageNum - 1)) {
+      try { pdfPage.cleanup?.(); } catch {}
+    }
   }
-
-  // Crop strictly to normalized percentages { l, t, w, h } at crisp HD resolution
-  const fullScale = clamp((baseW * scaleMult) / Math.max(1, vp1.width * (cropRect.w / 100)), 2.2, 6.0);
-  const maxAllowed = 4096 / Math.max(vp1.width, vp1.height);
-  const renderScale = Math.min(fullScale, maxAllowed);
-  const fullVp = pdfPage.getViewport({ scale: renderScale });
-
-  const sx = Math.max(0, Math.floor((cropRect.l / 100) * fullVp.width));
-  const sy = Math.max(0, Math.floor((cropRect.t / 100) * fullVp.height));
-  const sw = Math.max(2, Math.min(Math.round(fullVp.width) - sx, Math.round((cropRect.w / 100) * fullVp.width)));
-  const sh = Math.max(2, Math.min(Math.round(fullVp.height) - sy, Math.round((cropRect.h / 100) * fullVp.height)));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = sw;
-  canvas.height = sh;
-  const ctx = canvas.getContext('2d', { alpha: false });
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, sw, sh);
-  await pdfPage.render({
-    canvasContext: ctx,
-    viewport: fullVp,
-    transform: [1, 0, 0, 1, -sx, -sy],
-  }).promise;
-  return canvas;
 }
 
 function getSnipCacheKey(page, rect) {
@@ -4585,8 +5996,8 @@ function findVisiblePageNodeAtClient(clientX, clientY) {
   for (const idx of indices) {
     const pageEl = state.pageNodes[idx];
     if (!pageEl || !pageEl.isConnected) continue;
-    const r = pageEl.getBoundingClientRect();
-    if (r.width > 0 && r.height > 0) candidates.push({ idx, pageEl, r });
+    const r = getPageBoxRect(pageEl);
+    if (r && r.width > 0 && r.height > 0) candidates.push({ idx, pageEl, r });
   }
   const exact = candidates.find(
     (c) => clientX >= c.r.left && clientX <= c.r.right && clientY >= c.r.top && clientY <= c.r.bottom
@@ -4687,8 +6098,8 @@ function paintMarginNotesOnPage(idx) {
         const dropY = Number.isFinite(ev?.clientY) ? ev.clientY : lastY;
         const target = findVisiblePageNodeAtClient(dropX, dropY);
         const dropIdx = target ? target.idx : idx;
-        const dropRect = target ? target.r : node.getBoundingClientRect();
-        if (dropRect.width > 0 && dropRect.height > 0) {
+        const dropRect = target ? target.r : getPageBoxRect(node);
+        if (dropRect && dropRect.width > 0 && dropRect.height > 0) {
           note.page = dropIdx + 1;
           note.xPct = clamp(((dropX - dropRect.left) / dropRect.width) * 100, 2, 98);
           note.yPct = clamp(((dropY - dropRect.top) / dropRect.height) * 100, 2, 98);
@@ -4820,6 +6231,7 @@ function saveMarginNoteFromPopover() {
 function deleteMarginNoteById(id) {
   const target = state.marginNotes.find((n) => n.id === id);
   if (!target) return;
+  pushAnnotationUndoSnapshot(`Sticky note (p. ${target.page})`);
   state.marginNotes = state.marginNotes.filter((n) => n.id !== id);
   if (state.marginEditDraft?.id === id) closeMarginNotePopover();
   paintMarginNotesOnPage(target.page - 1);
@@ -4829,6 +6241,11 @@ function deleteMarginNoteById(id) {
   state.pageFlip?.refreshSnapshots?.();
   updateHighlightsUi();
   schedulePersistState();
+  showToast(`Deleted sticky note on Page ${target.page}`, {
+    durationMs: 4500,
+    actionLabel: 'Undo',
+    onAction: undoLastAnnotationChange,
+  });
 }
 
 /* ---------- 6. 3x HD Diagram / Equation Snip Tool ---------- */
@@ -4853,8 +6270,8 @@ async function executeSnipCapture(pageNode, selClientRect) {
   const idx = Number(pageNode.dataset.pageIndex);
   if (!Number.isFinite(idx)) return;
   const pageNum = idx + 1;
-  const pr = pageNode.getBoundingClientRect();
-  if (!pr.width || !pr.height) return;
+  const pr = getPageBoxRect(pageNode);
+  if (!pr || !pr.width || !pr.height) return;
 
   const left = clamp(selClientRect.left, pr.left, pr.right);
   const right = clamp(selClientRect.right, pr.left, pr.right);
@@ -4972,6 +6389,7 @@ function formatHighlightsAsNotesText(list) {
 function removeHighlightById(id) {
   const target = state.highlights.find((h) => h.id === id);
   if (!target) return;
+  pushAnnotationUndoSnapshot(`Highlight (p. ${target.page})`);
   state.highlights = state.highlights.filter((x) => x.id !== id);
   if (state.activeHlDraft?.mode === 'edit' && state.activeHlDraft.id === id) {
     hideHighlightPopover();
@@ -4983,6 +6401,11 @@ function removeHighlightById(id) {
   state.pageFlip?.refreshSnapshots?.();
   updateHighlightsUi();
   schedulePersistState();
+  showToast(`Deleted highlight on Page ${target.page}`, {
+    durationMs: 4500,
+    actionLabel: 'Undo',
+    onAction: undoLastAnnotationChange,
+  });
 }
 
 function passesSavesPageFilter(pageNum, visiblePages) {
@@ -5060,9 +6483,11 @@ function renderSavesDrawerPane() {
 
   if (els.savesSummary) {
     if (state.hlFilterMode === 'page' && state.hlFilterPage) {
-      els.savesSummary.textContent = `Page ${state.hlFilterPage}: ${visibleCount} saved`;
+      els.savesSummary.textContent = `Page ${formatPageRef(state.hlFilterPage)}: ${visibleCount} saved`;
     } else if (state.hlFilterMode === 'current') {
-      const lbl = visiblePages.length === 2 ? `Pages ${visiblePages[0]}-${visiblePages[1]}` : `Page ${visiblePages[0] || 1}`;
+      const lbl = visiblePages.length === 2
+        ? `Pages ${formatPageRef(visiblePages[0])}–${formatPageRef(visiblePages[1])}`
+        : `Page ${formatPageRef(visiblePages[0] || 1)}`;
       els.savesSummary.textContent = `${lbl}: ${visibleCount} saved`;
     } else {
       els.savesSummary.textContent = `${totalAllCount} saved`;
@@ -5284,9 +6709,15 @@ function renderSavesDrawerPane() {
         row.innerHTML = `<span>★ Bookmark — Page ${p}</span><button class="drawer-close" title="Remove">✕</button>`;
         row.addEventListener('click', (e) => {
           if (e.target.closest('button')) {
+            pushAnnotationUndoSnapshot(`Bookmark p. ${p}`);
             state.bookmarks = state.bookmarks.filter((x) => x !== p);
             updateBookmarkUi();
             schedulePersistState();
+            showToast(`Removed bookmark on Page ${p}`, {
+              durationMs: 4200,
+              actionLabel: 'Undo',
+              onAction: undoLastAnnotationChange,
+            });
             return;
           }
           jumpToPage(p, false, { reason: 'bookmark' });
@@ -5443,8 +6874,8 @@ function extractSelectionHighlightDraft() {
   for (const idx of candidateIndices) {
     const node = state.pageNodes[idx];
     if (!node) continue;
-    const pageRect = node.getBoundingClientRect();
-    if (!pageRect.width || !pageRect.height) continue;
+    const pageRect = getPageBoxRect(node);
+    if (!pageRect || !pageRect.width || !pageRect.height) continue;
     pageEntries.push({ idx, pageRect, rawRects: [] });
   }
   if (!pageEntries.length) return null;
@@ -5586,6 +7017,7 @@ function applyHighlightColor(color) {
       }
     }
     try {
+      pendingPageSelectionRestore.clear();
       window.getSelection()?.removeAllRanges?.();
     } catch {}
   }
@@ -5606,7 +7038,12 @@ function deleteActiveHighlight() {
       : [];
   if (!idsToDelete.length) return;
   const delSet = new Set(idsToDelete);
-  const affectedPages = new Set(state.highlights.filter((h) => delSet.has(h.id)).map((h) => h.page - 1));
+  const removedList = state.highlights.filter((h) => delSet.has(h.id));
+  if (!removedList.length) return;
+  pushAnnotationUndoSnapshot(
+    removedList.length === 1 ? `Highlight (p. ${removedList[0].page})` : `${removedList.length} highlights`
+  );
+  const affectedPages = new Set(removedList.map((h) => h.page - 1));
   state.highlights = state.highlights.filter((h) => !delSet.has(h.id));
   for (const idx of affectedPages) {
     paintUserHighlightsOnPage(idx);
@@ -5621,6 +7058,10 @@ function deleteActiveHighlight() {
   updateHighlightsUi();
   schedulePersistState();
   hideHighlightPopover();
+  showToast(
+    removedList.length === 1 ? `Deleted highlight on Page ${removedList[0].page}` : `Deleted ${removedList.length} highlights`,
+    { durationMs: 4500, actionLabel: 'Undo', onAction: undoLastAnnotationChange }
+  );
 }
 
 function findHighlightAtClientPoint(pageNode, clientX, clientY) {
@@ -5628,8 +7069,8 @@ function findHighlightAtClientPoint(pageNode, clientX, clientY) {
   const pageIdx = Number(pageNode.dataset.pageIndex);
   if (!Number.isFinite(pageIdx)) return null;
   const pageNum = pageIdx + 1;
-  const pageRect = pageNode.getBoundingClientRect();
-  if (!pageRect.width || !pageRect.height) return null;
+  const pageRect = getPageBoxRect(pageNode);
+  if (!pageRect || !pageRect.width || !pageRect.height) return null;
 
   const px = ((clientX - pageRect.left) / pageRect.width) * 100;
   const py = ((clientY - pageRect.top) / pageRect.height) * 100;
@@ -5657,7 +7098,7 @@ function findHighlightAtClientPoint(pageNode, clientX, clientY) {
 }
 
 /* ---------- Opening Books ---------- */
-async function openPdfSource(source, { title = 'Book', bookId = null, startPage = 1, bookmarks = [], stickyTabs = [], highlights = [], marginNotes = [], pinnedRefs = [] } = {}) {
+async function openPdfSource(source, { title = 'Book', bookId = null, startPage = 1, bookmarks = [], stickyTabs = [], highlights = [], marginNotes = [], pinnedRefs = [], updatedAt = '', relocatedFrom = null } = {}) {
   flushPersistState();
   els.loadingText.textContent = `Opening ${title}…`;
   els.loadingOverlay.hidden = false;
@@ -5670,6 +7111,7 @@ async function openPdfSource(source, { title = 'Book', bookId = null, startPage 
   state.committedZoom = 1;
   setZoom(1, true);
 
+  let passwordCancelled = false;
   try {
     const loadingTask = pdfjsLib.getDocument({
       ...(typeof source === 'string' ? { url: source } : { data: source }),
@@ -5677,10 +7119,31 @@ async function openPdfSource(source, { title = 'Book', bookId = null, startPage 
       cMapPacked: true,
       standardFontDataUrl: '/vendor/pdfjs/standard_fonts/',
     });
+    loadingTask.onPassword = async (updatePassword, reason) => {
+      const incorrect = reason === (pdfjsLib.PasswordResponses?.INCORRECT_PASSWORD ?? 2);
+      const pwd = await requestPdfPassword({ title, incorrect });
+      if (pwd === null) {
+        passwordCancelled = true;
+        try { loadingTask.destroy(); } catch {}
+        return;
+      }
+      updatePassword(pwd);
+    };
     const pdf = await loadingTask.promise;
+    resolvePasswordDialog(null);
 
     state.pdfDoc = pdf;
     state.totalPages = pdf.numPages;
+    state.pageAspects = new Array(pdf.numPages);
+    state.pageLabels = null;
+    try {
+      const labels = await pdf.getPageLabels();
+      if (Array.isArray(labels) && labels.length) {
+        state.pageLabels = labels;
+      }
+    } catch {
+      state.pageLabels = null;
+    }
     state.bookTitle = title;
     state.bookId = bookId;
     state.bookmarks = Array.isArray(bookmarks) ? [...bookmarks] : [];
@@ -5690,34 +7153,44 @@ async function openPdfSource(source, { title = 'Book', bookId = null, startPage 
     state.pinnedRefs = normalizePinnedRefs(pinnedRefs);
     clearNavHistory();
 
-    // Recover saved local progress if missing from server entry
+    const serverUpdatedMs = updatedAt ? (Date.parse(String(updatedAt)) || 0) : 0;
+    state.bookUpdatedAtMs = serverUpdatedMs;
+    let recoveredFromLocal = false;
+
+    // Recover saved local progress only when local snapshot is strictly newer than server record
     let targetPage = Number.isFinite(Number(startPage)) && Number(startPage) >= 1 ? Math.floor(Number(startPage)) : null;
     if (bookId) {
       try {
         const local = JSON.parse(localStorage.getItem(`flipbook:${bookId}`) || 'null');
-        if (!targetPage && local?.lastPage) targetPage = local.lastPage;
-        if (Array.isArray(local?.bookmarks) && !state.bookmarks.length) state.bookmarks = local.bookmarks;
-        if (Array.isArray(local?.stickyTabs) && !state.stickyTabs.length) {
-          state.stickyTabs = normalizeStickyTabs(local.stickyTabs);
-        }
-        if (Array.isArray(local?.highlights) && !state.highlights.length) {
-          state.highlights = normalizeHighlightsList(local.highlights);
-        }
-        if (Array.isArray(local?.marginNotes) && !state.marginNotes.length) {
-          state.marginNotes = normalizeMarginNotes(local.marginNotes);
-        }
-        if (Array.isArray(local?.pinnedRefs) && !state.pinnedRefs.length) {
-          state.pinnedRefs = normalizePinnedRefs(local.pinnedRefs);
+        if (local && typeof local === 'object') {
+          const localUpdatedMs = Number(local.updatedAtMs) || (local.updatedAt ? (Date.parse(local.updatedAt) || 0) : 0);
+          const serverIsEmpty = !serverUpdatedMs && !state.bookmarks.length && !state.stickyTabs.length && !state.highlights.length && !state.marginNotes.length && !state.pinnedRefs.length;
+          const shouldPreferLocal = isLocalOnlyBookId(bookId) || (localUpdatedMs > 0 && localUpdatedMs > serverUpdatedMs) || (serverIsEmpty && !localUpdatedMs);
+          if (shouldPreferLocal) {
+            if ((!targetPage || localUpdatedMs > serverUpdatedMs) && Number(local.lastPage) >= 1) {
+              targetPage = Math.floor(Number(local.lastPage));
+            }
+            if (Array.isArray(local.bookmarks)) state.bookmarks = [...local.bookmarks];
+            if (Array.isArray(local.stickyTabs)) state.stickyTabs = normalizeStickyTabs(local.stickyTabs);
+            if (Array.isArray(local.highlights)) state.highlights = normalizeHighlightsList(local.highlights);
+            if (Array.isArray(local.marginNotes)) state.marginNotes = normalizeMarginNotes(local.marginNotes);
+            if (Array.isArray(local.pinnedRefs)) state.pinnedRefs = normalizePinnedRefs(local.pinnedRefs);
+            if (localUpdatedMs > serverUpdatedMs) {
+              state.bookUpdatedAtMs = localUpdatedMs;
+              recoveredFromLocal = !isLocalOnlyBookId(bookId);
+            }
+          }
         }
       } catch {
-        // ignore
+        // ignore storage errors
       }
     }
     if (!targetPage) targetPage = 1;
 
     const firstPage = await pdf.getPage(1);
     const vp1 = firstPage.getViewport({ scale: 1 });
-    state.pageAspect = vp1.width / vp1.height;
+    state.pageAspect = vp1.width / Math.max(1, vp1.height);
+    state.pageAspects[0] = state.pageAspect;
 
     els.bookTitleLabel.textContent = title;
     document.title = `${title} — FlipBook Reader`;
@@ -5729,23 +7202,136 @@ async function openPdfSource(source, { title = 'Book', bookId = null, startPage 
     updateBookmarkUi();
     updateHighlightsUi();
     renderRefPinsLayer();
+    if (recoveredFromLocal) {
+      schedulePersistState();
+    } else if (bookId) {
+      try {
+        localStorage.setItem(`flipbook:${bookId}`, JSON.stringify({
+          lastPage: startIdx + 1,
+          bookmarks: state.bookmarks,
+          stickyTabs: state.stickyTabs,
+          highlights: state.highlights,
+          marginNotes: state.marginNotes,
+          pinnedRefs: state.pinnedRefs,
+          updatedAt: updatedAt || new Date(state.bookUpdatedAtMs || Date.now()).toISOString(),
+          updatedAtMs: state.bookUpdatedAtMs || Date.now(),
+        }));
+      } catch {
+        // ignore storage errors
+      }
+    }
     fetchLibrary({ applySettings: false });
+    if (relocatedFrom) {
+      showToast(`Relocated PDF and restored notes & reading progress`, { durationMs: 4200 });
+    }
   } catch (err) {
+    resolvePasswordDialog(null);
     disposeBook();
     state.pdfDoc = null;
     els.welcomeOverlay.hidden = false;
-    showToast(`Failed to open PDF: ${err?.message || err}`, { isError: true, durationMs: 5200 });
+    if (passwordCancelled) {
+      showToast('Cancelled opening password-protected PDF.', { durationMs: 2600 });
+    } else {
+      showToast(`Failed to open PDF: ${err?.message || err}`, { isError: true, durationMs: 5200 });
+    }
   } finally {
     els.loadingOverlay.hidden = true;
   }
 }
 
-async function openBookById(bookId, overridePage = null) {
+async function relocateMissingBook(book) {
+  if (!book?.id) return;
+  if (window.webkit?.messageHandlers?.flipbook) {
+    els.libraryModal.hidden = true;
+    window.webkit.messageHandlers.flipbook.postMessage({ action: 'pickFile', relinkFromId: book.id });
+    return;
+  }
+  try {
+    const res = await fetch('/api/relink-book', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fromId: book.id }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || data?.error) {
+      throw new Error(data?.error || `Relocate failed (${res.status})`);
+    }
+    if (data && !data.cancelled && data.id) {
+      await openPdfSource(data.url, {
+        title: data.title,
+        bookId: data.id,
+        startPage: data.lastPage || 1,
+        bookmarks: data.bookmarks || [],
+        stickyTabs: data.stickyTabs || [],
+        highlights: data.highlights || [],
+        marginNotes: data.marginNotes || [],
+        pinnedRefs: data.pinnedRefs || [],
+        updatedAt: data.updatedAt || data.lastOpened || '',
+        relocatedFrom: data.relocatedFrom || book.path || book.title,
+      });
+    }
+  } catch (err) {
+    showToast(err?.message || 'Could not relocate PDF', { isError: true, durationMs: 4600 });
+  }
+}
+
+async function removeLibraryBook(book) {
+  if (!book?.id) return;
+  const annCount =
+    (book.bookmarks?.length || 0) +
+    (book.stickyTabs?.length || 0) +
+    (book.highlights?.length || 0) +
+    (book.marginNotes?.length || 0) +
+    (book.pinnedRefs?.length || 0);
+  const details = annCount > 0
+    ? ` This will also permanently remove ${annCount} saved item${annCount === 1 ? '' : 's'} (highlights, notes, tabs, bookmarks).`
+    : '';
+  const ok = await requestDestructiveConfirm({
+    title: 'Remove Book from Library',
+    message: `Remove "${book.title || 'this PDF'}" from FlipBook Reader?${details}`,
+    confirmLabel: 'Remove',
+  });
+  if (!ok) return;
+  try {
+    const res = await fetch('/api/library/remove', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: book.id }),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      throw new Error(data?.error || `Remove failed (${res.status})`);
+    }
+    try { localStorage.removeItem(`flipbook:${book.id}`); } catch {}
+    if (state.bookId === book.id) {
+      disposeBook();
+      state.pdfDoc = null;
+      els.welcomeOverlay.hidden = false;
+    }
+    await fetchLibrary({ applySettings: false });
+    showToast(`Removed "${book.title || 'book'}" from library`, { durationMs: 2600 });
+  } catch (err) {
+    showToast(err?.message || 'Failed to remove book', { isError: true });
+  }
+}
+
+async function openBookById(bookId, overridePage = null, relocated = false) {
   const lib = await fetchLibrary({ applySettings: false });
   const books = lib?.books || state.libraryBooks || [];
   const book = books.find((b) => b.id === bookId);
   if (!book) {
     showToast('Book not found in library.', { isError: true });
+    return;
+  }
+  if (book.missing) {
+    els.libraryModal.hidden = false;
+    renderLibraryLists();
+    const ok = await requestDestructiveConfirm({
+      title: 'PDF File Moved or Missing',
+      message: `"${book.title}" was not found at ${book.path || 'its original path'}. Locate the PDF to restore your ${book.highlights?.length || 0} highlights and ${book.marginNotes?.length || 0} notes?`,
+      confirmLabel: 'Locate PDF…',
+    });
+    if (ok) await relocateMissingBook(book);
     return;
   }
   const targetPage = overridePage || book.lastPage || 1;
@@ -5758,6 +7344,8 @@ async function openBookById(bookId, overridePage = null) {
     highlights: book.highlights || [],
     marginNotes: book.marginNotes || [],
     pinnedRefs: book.pinnedRefs || [],
+    updatedAt: book.updatedAt || book.lastOpened || '',
+    relocatedFrom: relocated ? (book.path || book.title) : (book.relocatedFrom || null),
   });
 }
 
@@ -5784,13 +7372,19 @@ async function openLocalFileBlob(file) {
   }
 }
 
-async function pickFileViaHost() {
+async function pickFileViaHost(relinkFromId = null) {
   if (window.webkit?.messageHandlers?.flipbook) {
-    window.webkit.messageHandlers.flipbook.postMessage({ action: 'pickFile' });
+    window.webkit.messageHandlers.flipbook.postMessage(
+      relinkFromId ? { action: 'pickFile', relinkFromId } : { action: 'pickFile' }
+    );
     return;
   }
   try {
-    const res = await fetch('/api/pick-file', { method: 'POST' });
+    const endpoint = relinkFromId ? '/api/relink-book' : '/api/pick-file';
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      ...(relinkFromId ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fromId: relinkFromId }) } : {}),
+    });
     const data = await res.json().catch(() => null);
     if (!res.ok || data?.error) {
       throw new Error(data?.error || `Picker failed (${res.status})`);
@@ -5805,6 +7399,8 @@ async function pickFileViaHost() {
         highlights: data.highlights || [],
         marginNotes: data.marginNotes || [],
         pinnedRefs: data.pinnedRefs || [],
+        updatedAt: data.updatedAt || data.lastOpened || '',
+        relocatedFrom: data.relocatedFrom || null,
       });
     }
   } catch (err) {
@@ -5816,27 +7412,110 @@ async function pickFileViaHost() {
   }
 }
 
+function getBookAnnotationCount(book) {
+  return (
+    (book.bookmarks?.length || 0) +
+    (book.stickyTabs?.length || 0) +
+    (book.highlights?.length || 0) +
+    (book.marginNotes?.length || 0) +
+    (book.pinnedRefs?.length || 0)
+  );
+}
+
 function renderLibraryLists() {
-  const books = state.libraryBooks || [];
-  const renderInto = (container) => {
-    container.innerHTML = '';
-    if (!books.length) {
-      container.innerHTML = '<div class="search-status">No recent books yet. Open any PDF file to get started.</div>';
-      return;
-    }
-    for (const book of books) {
+  const allBooks = state.libraryBooks || [];
+  const availableBooks = allBooks.filter((b) => !b.missing);
+
+  if (els.welcomeRecentList) {
+    els.welcomeRecentList.innerHTML = '';
+    for (const book of availableBooks.slice(0, 12)) {
       const btn = document.createElement('button');
+      btn.type = 'button';
       btn.className = 'recent-row';
       const pageLabel = book.totalPages ? `p. ${book.lastPage || 1} / ${book.totalPages}` : `p. ${book.lastPage || 1}`;
       btn.innerHTML = `<span class="recent-title">${escapeHtml(book.title)}</span><span class="recent-meta">${pageLabel}</span>`;
       btn.addEventListener('click', () => openBookById(book.id, book.lastPage || 1));
-      container.appendChild(btn);
+      els.welcomeRecentList.appendChild(btn);
     }
-  };
+    if (!availableBooks.length && allBooks.length) {
+      const missingBtn = document.createElement('button');
+      missingBtn.type = 'button';
+      missingBtn.className = 'recent-row is-missing';
+      missingBtn.innerHTML = `<span class="recent-title">Moved or offline PDFs (${allBooks.length})</span><span class="recent-meta">Locate in Library ›</span>`;
+      missingBtn.addEventListener('click', () => {
+        els.libraryModal.hidden = false;
+      });
+      els.welcomeRecentList.appendChild(missingBtn);
+    }
+  }
+  els.welcomeRecentWrap.hidden = allBooks.length === 0;
 
-  els.welcomeRecentWrap.hidden = books.length === 0;
-  renderInto(els.welcomeRecentList);
-  renderInto(els.libraryList);
+  if (els.libraryList) {
+    els.libraryList.innerHTML = '';
+    if (!allBooks.length) {
+      els.libraryList.innerHTML = '<div class="search-status">No recent books yet. Open any PDF file to get started.</div>';
+      return;
+    }
+    for (const book of allBooks) {
+      const wrap = document.createElement('div');
+      wrap.className = 'recent-row-wrap';
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `recent-row${book.missing ? ' is-missing' : ''}`;
+      if (book.path) btn.title = book.path;
+      const pageLabel = book.totalPages ? `p. ${book.lastPage || 1} / ${book.totalPages}` : `p. ${book.lastPage || 1}`;
+      const annCount = getBookAnnotationCount(book);
+      const annBadge = annCount > 0 ? `<span class="recent-badge">${annCount} saved</span>` : '';
+      const missingBadge = book.missing ? '<span class="recent-badge is-missing">Missing</span>' : '';
+      const subPath = book.missing && book.path ? `<span class="recent-sub">${escapeHtml(book.path)}</span>` : '';
+      btn.innerHTML = `
+        <span class="recent-main">
+          <span class="recent-title">${escapeHtml(book.title)}</span>
+          ${subPath}
+        </span>
+        <span class="recent-meta-col">
+          ${missingBadge}
+          ${annBadge}
+          <span class="recent-meta">${pageLabel}</span>
+        </span>
+      `;
+      btn.addEventListener('click', () => {
+        if (book.missing) relocateMissingBook(book);
+        else openBookById(book.id, book.lastPage || 1);
+      });
+      wrap.appendChild(btn);
+
+      const actions = document.createElement('div');
+      actions.className = 'recent-row-actions';
+      if (book.missing) {
+        const relinkBtn = document.createElement('button');
+        relinkBtn.type = 'button';
+        relinkBtn.className = 'recent-action-btn';
+        relinkBtn.textContent = 'Relocate…';
+        relinkBtn.title = 'Locate moved PDF and restore highlights & notes';
+        relinkBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          relocateMissingBook(book);
+        });
+        actions.appendChild(relinkBtn);
+      }
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'recent-action-btn recent-remove-btn';
+      removeBtn.textContent = '✕';
+      removeBtn.title = 'Remove book from library';
+      removeBtn.setAttribute('aria-label', `Remove ${book.title || 'book'} from library`);
+      removeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        removeLibraryBook(book);
+      });
+      actions.appendChild(removeBtn);
+      wrap.appendChild(actions);
+
+      els.libraryList.appendChild(wrap);
+    }
+  }
 }
 
 /* ---------- Toolbar Auto-Hide ---------- */
@@ -6137,7 +7816,8 @@ function ensureMagHiResPage(idx, desiredW) {
         return;
       }
       const vp1 = pdfPage.getViewport({ scale: 1 });
-      const vp = pdfPage.getViewport({ scale: clampedW / Math.max(1, vp1.width) });
+      const safeScale = Math.max(0.1, Math.min(clampedW / Math.max(1, vp1.width), 6144 / Math.max(1, vp1.height)));
+      const vp = pdfPage.getViewport({ scale: safeScale });
       const hiCanvas = document.createElement('canvas');
       hiCanvas.width = Math.max(1, Math.floor(vp.width));
       hiCanvas.height = Math.max(1, Math.floor(vp.height));
@@ -6226,15 +7906,36 @@ function drawMagPageContent(
   ctx.rect(x, y, w, h);
   ctx.clip();
 
+  const computeMagFitBox = (bx, by, bw, bh) => {
+    if (!srcCanvas || srcCanvas.width <= 0 || srcCanvas.height <= 0) {
+      return { x: bx, y: by, w: bw, h: bh };
+    }
+    const srcAspect = srcCanvas.width / srcCanvas.height;
+    const dstAspect = bw / Math.max(1, bh);
+    if (Math.abs(srcAspect - dstAspect) <= 0.008) {
+      return { x: bx, y: by, w: bw, h: bh };
+    }
+    const s = Math.min(bw / srcCanvas.width, bh / srcCanvas.height);
+    const rw = srcCanvas.width * s;
+    const rh = srcCanvas.height * s;
+    return {
+      x: bx + (bw - rw) / 2,
+      y: by + (bh - rh) / 2,
+      w: rw,
+      h: rh,
+    };
+  };
+
   if (reverseBack) {
     ctx.fillStyle = dark ? '#191a1f' : getPaperSurfaceColor(true);
     ctx.fillRect(x, y, w, h);
     if (srcCanvas && srcCanvas.width > 0 && srcCanvas.height > 0) {
+      const revFit = computeMagFitBox(0, 0, w, h);
       ctx.save();
       ctx.translate(x + w, y);
       ctx.scale(-1, 1);
       ctx.globalAlpha *= dark ? 0.16 : 0.12;
-      drawMagFilteredCanvas(ctx, srcCanvas, 0, 0, w, h);
+      drawMagFilteredCanvas(ctx, srcCanvas, revFit.x, revFit.y, revFit.w, revFit.h);
       ctx.restore();
     }
     drawMagPaperGrain(ctx, x, y, w, h);
@@ -6245,12 +7946,17 @@ function drawMagPageContent(
   ctx.fillStyle = dark ? '#17181c' : getPaperSurfaceColor(false);
   ctx.fillRect(x, y, w, h);
 
+  const contentBox = computeMagFitBox(x, y, w, h);
   if (srcCanvas && srcCanvas.width > 0 && srcCanvas.height > 0) {
-    drawMagFilteredCanvas(ctx, srcCanvas, x, y, w, h);
+    drawMagFilteredCanvas(ctx, srcCanvas, contentBox.x, contentBox.y, contentBox.w, contentBox.h);
   }
   drawMagPaperGrain(ctx, x, y, w, h);
 
   if (drawHighlights && hasPage) {
+    const cx0 = contentBox.x;
+    const cy0 = contentBox.y;
+    const cw = contentBox.w;
+    const ch = contentBox.h;
     const pageNum = idx + 1;
     const hlPalette = dark ? MAG_HL_FILLS_DARK : MAG_HL_FILLS_LIGHT;
     let hlStarted = false;
@@ -6262,12 +7968,12 @@ function drawMagPageContent(
         hlStarted = true;
       }
       ctx.fillStyle = hlPalette[hl.color] || hlPalette.yellow;
-      const radPx = 5 * (w / Math.max(1, state.pageW || 400));
+      const radPx = 5 * (cw / Math.max(1, state.pageW || 400));
       for (const rect of hl.rects) {
-        const hx = x + (rect.l / 100) * w;
-        const hy = y + (rect.t / 100) * h;
-        const hw = (rect.w / 100) * w;
-        const hh = (rect.h / 100) * h;
+        const hx = cx0 + (rect.l / 100) * cw;
+        const hy = cy0 + (rect.t / 100) * ch;
+        const hw = (rect.w / 100) * cw;
+        const hh = (rect.h / 100) * ch;
         const r = Math.min(radPx, hw * 0.36, hh * 0.36);
         if (r > 0.3) {
           roundRectPathCustom(ctx, hx, hy, hw, hh, [r, r, r, r]);
@@ -6287,17 +7993,17 @@ function drawMagPageContent(
       ctx.save();
       ctx.globalCompositeOperation = dark ? 'screen' : 'multiply';
       ctx.fillStyle = dark ? 'rgba(255, 214, 70, 0.36)' : 'rgba(255, 224, 51, 0.48)';
-      const sRadPx = 4 * (w / Math.max(1, state.pageW || 400));
+      const sRadPx = 4 * (cw / Math.max(1, state.pageW || 400));
       for (const box of searchBoxes) {
         const lp = parseFloat(box.style.left);
         const tp = parseFloat(box.style.top);
         const wp = parseFloat(box.style.width);
         const hp = parseFloat(box.style.height);
         if (!Number.isFinite(lp) || !Number.isFinite(tp) || !Number.isFinite(wp) || !Number.isFinite(hp)) continue;
-        const hx = x + (lp / 100) * w;
-        const hy = y + (tp / 100) * h;
-        const hw = (wp / 100) * w;
-        const hh = (hp / 100) * h;
+        const hx = cx0 + (lp / 100) * cw;
+        const hy = cy0 + (tp / 100) * ch;
+        const hw = (wp / 100) * cw;
+        const hh = (hp / 100) * ch;
         const r = Math.min(sRadPx, hw * 0.36, hh * 0.36);
         if (r > 0.3) {
           roundRectPathCustom(ctx, hx, hy, hw, hh, [r, r, r, r]);
@@ -6309,8 +8015,8 @@ function drawMagPageContent(
       ctx.restore();
     }
 
-    drawMagTextSelection(ctx, state.pageNodes[idx], x, y, w, h, dark);
-    drawMagMarginNotes(ctx, pageNum, x, y, w, h);
+    drawMagTextSelection(ctx, state.pageNodes[idx], cx0, cy0, cw, ch, dark);
+    drawMagMarginNotes(ctx, pageNum, cx0, cy0, cw, ch);
   }
 
   if (innerSpine) {
@@ -6387,59 +8093,25 @@ function drawMagMarginNotes(ctx, pageNum, x, y, w, h) {
 }
 
 function drawMagTextSelection(ctx, pageNode, x, y, w, h, dark) {
-  const sel = document.getSelection();
-  if (!sel || sel.isCollapsed || !sel.rangeCount) return;
-  const textLayer = pageNode?.querySelector('.textLayer');
-  if (!textLayer) return;
-  const pr = pageNode.getBoundingClientRect();
-  if (!pr.width || !pr.height) return;
+  const geom = computePageSelectionGeometry(pageNode, document.getSelection());
+  if (!geom || !geom.pathD || geom.viewW <= 0 || geom.viewH <= 0) return;
 
-  let started = false;
-  const subRange = document.createRange();
-
-  for (let i = 0; i < sel.rangeCount; i++) {
-    const range = sel.getRangeAt(i);
-    if (range.collapsed || !range.intersectsNode(textLayer)) continue;
-
-    const root = textLayer.contains(range.commonAncestorContainer) ? range.commonAncestorContainer : textLayer;
-    let node = root.nodeType === Node.TEXT_NODE ? root : null;
-    let walker = null;
-    if (!node) {
-      walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-      node = walker.nextNode();
-    }
-
-    while (node) {
-      if (textLayer.contains(node) && range.intersectsNode(node)) {
-        const len = node.nodeValue?.length || 0;
-        if (len > 0) {
-          const start = node === range.startContainer ? range.startOffset : 0;
-          const end = node === range.endContainer ? range.endOffset : len;
-          if (end > start) {
-            subRange.setStart(node, start);
-            subRange.setEnd(node, end);
-            for (const cr of subRange.getClientRects()) {
-              if (cr.width < 0.5 || cr.height < 0.5) continue;
-              const rx = (cr.left - pr.left) / pr.width;
-              const ry = (cr.top - pr.top) / pr.height;
-              const rw = cr.width / pr.width;
-              const rh = cr.height / pr.height;
-              if (rx + rw <= 0 || rx >= 1 || ry + rh <= 0 || ry >= 1) continue;
-              if (!started) {
-                ctx.save();
-                ctx.fillStyle = dark ? 'rgba(138, 180, 248, 0.36)' : 'rgba(0, 122, 255, 0.28)';
-                started = true;
-              }
-              ctx.fillRect(x + rx * w, y + ry * h, rw * w, rh * h);
-            }
-          }
-        }
-      }
-      node = walker ? walker.nextNode() : null;
-    }
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(w / geom.viewW, h / geom.viewH);
+  const path = new Path2D(geom.pathD);
+  if (dark) {
+    ctx.globalCompositeOperation = 'difference';
+    ctx.fillStyle = '#ffffff';
+    ctx.fill(path, 'evenodd');
+    ctx.globalCompositeOperation = 'color-dodge';
+    ctx.fillStyle = '#202020';
+    ctx.fill(path, 'evenodd');
   }
-
-  if (started) ctx.restore();
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.fillStyle = SELECTION_BG_HEX;
+  ctx.fill(path, 'evenodd');
+  ctx.restore();
 }
 
 function drawMagFilteredCanvas(ctx, srcCanvas, x, y, w, h) {
@@ -8203,7 +9875,18 @@ function setTheme(theme, persist = true) {
   if (persist) schedulePersistState();
 }
 
-function setReadDark(enabled, persist = true) {
+let activeReadDarkTransition = null;
+let activeReadDarkWaveAnim = null;
+
+function warmVisibleDarkCanvases() {
+  if (!state.readDark || state.scrollMode !== 'flip' || state.zoom > 1.05 || !isCanvasDarkFilterSupported()) return;
+  for (const i of getVisibleIndices()) {
+    const c = state.pageNodes[i]?.querySelector('canvas.fb-canvas');
+    if (c) getBakedDarkCanvas(c);
+  }
+}
+
+function applyReadDarkState(enabled, persist = true, { deferBake = false } = {}) {
   state.readDark = !!enabled;
   document.body.classList.toggle('read-dark', state.readDark);
   if (els.btnDarkRead) {
@@ -8212,23 +9895,103 @@ function setReadDark(enabled, persist = true) {
   }
   state.pageFlip?.refreshSnapshots?.();
   if (Number.isInteger(singleStackMeta.renderedIdx) && els.singleCollectedStack && !els.singleCollectedStack.hidden) {
-    paintSingleStackTopCard(singleStackMeta.renderedIdx, { force: true });
+    const existingMini = els.scsTopCard?.querySelector('canvas.scs-mini-canvas');
+    if (!existingMini || existingMini.dataset.darkBaked === '1') {
+      paintSingleStackTopCard(singleStackMeta.renderedIdx, { force: true });
+    }
   }
-  if (state.readDark && state.scrollMode === 'flip' && state.zoom <= 1.05 && isCanvasDarkFilterSupported()) {
-    requestAnimationFrame(() => {
-      for (const i of getVisibleIndices()) {
-        const c = state.pageNodes[i]?.querySelector('canvas.fb-canvas');
-        if (c) getBakedDarkCanvas(c);
-      }
-    });
+  if (!deferBake && state.readDark && state.scrollMode === 'flip' && state.zoom <= 1.05 && isCanvasDarkFilterSupported()) {
+    requestAnimationFrame(warmVisibleDarkCanvases);
   }
   if (state.magEnabled) {
-    scheduleMagnifierRedraw();
+    if (state.magRedrawRaf) {
+      cancelAnimationFrame(state.magRedrawRaf);
+      state.magRedrawRaf = 0;
+    }
+    drawMagnifierFrame();
   }
   if (state.curtainEnabled) {
     positionFocusCurtain();
   }
   if (persist) schedulePersistState();
+}
+
+function resolveReadDarkWaveOrigin(originX, originY) {
+  if (Number.isFinite(originX) && Number.isFinite(originY) && (originX > 0 || originY > 0)) {
+    return { x: originX, y: originY };
+  }
+  if (els.btnDarkRead) {
+    const r = els.btnDarkRead.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0 && r.bottom > 4 && r.top >= -4) {
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    }
+  }
+  return { x: Math.max(24, window.innerWidth - 82), y: 30 };
+}
+
+function setReadDark(enabled, persist = true, { animateWave = false, originX = null, originY = null } = {}) {
+  const nextDark = !!enabled;
+  const reducedMotion = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  if (!animateWave || typeof document.startViewTransition !== 'function' || reducedMotion) {
+    applyReadDarkState(nextDark, persist);
+    return;
+  }
+  if (nextDark === state.readDark) return;
+
+  if (activeReadDarkWaveAnim) {
+    try { activeReadDarkWaveAnim.cancel(); } catch {}
+    activeReadDarkWaveAnim = null;
+  }
+  if (activeReadDarkTransition) {
+    try { activeReadDarkTransition.skipTransition(); } catch {}
+    activeReadDarkTransition = null;
+  }
+
+  const { x, y } = resolveReadDarkWaveOrigin(originX, originY);
+  const endRadius = Math.hypot(
+    Math.max(x, window.innerWidth - x),
+    Math.max(y, window.innerHeight - y)
+  );
+
+  document.documentElement.classList.add('theme-wave-active');
+  let vt;
+  try {
+    vt = document.startViewTransition(() => {
+      applyReadDarkState(nextDark, persist, { deferBake: true });
+    });
+  } catch {
+    document.documentElement.classList.remove('theme-wave-active');
+    applyReadDarkState(nextDark, persist);
+    return;
+  }
+
+  activeReadDarkTransition = vt;
+  vt.ready.then(() => {
+    if (activeReadDarkTransition !== vt) return;
+    activeReadDarkWaveAnim = document.documentElement.animate(
+      {
+        clipPath: [
+          `circle(0px at ${x.toFixed(1)}px ${y.toFixed(1)}px)`,
+          `circle(${endRadius.toFixed(1)}px at ${x.toFixed(1)}px ${y.toFixed(1)}px)`,
+        ],
+      },
+      {
+        duration: 520,
+        easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
+        pseudoElement: '::view-transition-new(root)',
+        fill: 'both',
+      }
+    );
+  }).catch(() => {});
+
+  vt.finished.finally(() => {
+    if (activeReadDarkTransition === vt) {
+      activeReadDarkTransition = null;
+      activeReadDarkWaveAnim = null;
+      document.documentElement.classList.remove('theme-wave-active');
+      warmVisibleDarkCanvases();
+    }
+  });
 }
 
 function populateAmbientPresetSelect() {
@@ -8772,9 +10535,10 @@ function wireEvents() {
   els.btnFirstPage.addEventListener('click', () => jumpToPage(1, false));
   els.btnLastPage.addEventListener('click', () => jumpToPage(state.totalPages, false));
 
-  // Page Input jump
+  // Page Input jump (supports physical page numbers and logical PDF page labels)
   els.pageInput.addEventListener('focus', () => {
-    els.pageInput.value = String((getVisibleIndices()[0] ?? 0) + 1);
+    const curPage = (getVisibleIndices()[0] ?? 0) + 1;
+    els.pageInput.value = getPageDisplayLabel(curPage);
     els.pageInput.select();
   });
   els.pageInput.addEventListener('blur', () => {
@@ -8782,8 +10546,8 @@ function wireEvents() {
   });
   els.pageInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
-      const val = parseInt(els.pageInput.value, 10);
-      if (Number.isFinite(val)) jumpToPage(val, false);
+      const targetPage = resolvePageQueryToNumber(els.pageInput.value);
+      if (targetPage !== null) jumpToPage(targetPage, false);
       els.pageInput.blur();
     } else if (e.key === 'Escape') {
       els.pageInput.value = formatSpreadLabel();
@@ -8797,12 +10561,12 @@ function wireEvents() {
     const max = Math.max(1, Number(els.pageScrubber.max));
     const pct = max > 1 ? (val - 1) / (max - 1) : 0;
     els.scrubberTooltip.style.left = `${pct * 100}%`;
-    els.scrubberTooltip.textContent = `Page ${val}`;
+    els.scrubberTooltip.textContent = `Page ${formatPageRef(val)}`;
   };
   els.pageScrubber.addEventListener('input', () => {
     els.scrubberTooltip.hidden = false;
     updateScrubberTooltip();
-    els.pageInput.value = `${els.pageScrubber.value}/${state.totalPages}`;
+    els.pageInput.value = formatSpreadLabel([Math.max(0, Number(els.pageScrubber.value) - 1)]);
   });
   els.pageScrubber.addEventListener('change', () => {
     els.scrubberTooltip.hidden = true;
@@ -8855,6 +10619,12 @@ function wireEvents() {
     els.btnMore.classList.toggle('active', true);
   });
 
+  const closeModal = (modalEl) => {
+    if (!modalEl || modalEl.hidden) return;
+    modalEl.hidden = true;
+    restoreFocusAfterModalClose(modalEl);
+  };
+
   const openLibraryModal = () => {
     closeMarginNotePopover();
     closeStickyTabPopover();
@@ -8862,8 +10632,12 @@ function wireEvents() {
     hideHighlightPopover();
     els.moreMenu.hidden = true;
     fetchLibrary({ applySettings: false });
-    els.libraryModal.hidden = false;
+    if (els.libraryModal) {
+      els.libraryModal.hidden = false;
+      focusModalOnOpen(els.libraryModal, els.btnCloseLibrary);
+    }
   };
+  window.__flipbookOpenLibrary = openLibraryModal;
 
   const openShortcutsModal = () => {
     closeMarginNotePopover();
@@ -8872,24 +10646,23 @@ function wireEvents() {
     hideHighlightPopover();
     els.moreMenu.hidden = true;
     els.btnMore?.classList.remove('active');
-    if (els.libraryModal) els.libraryModal.hidden = true;
-    if (els.aboutModal) els.aboutModal.hidden = true;
-    if (els.lookupModal) els.lookupModal.hidden = true;
-    if (els.shortcutsModal) els.shortcutsModal.hidden = false;
+    closeModal(els.libraryModal);
+    closeModal(els.aboutModal);
+    closeModal(els.lookupModal);
+    if (els.shortcutsModal) {
+      els.shortcutsModal.hidden = false;
+      focusModalOnOpen(els.shortcutsModal, els.btnCloseShortcuts);
+    }
   };
   els.btnShortcutsApp?.addEventListener('click', openShortcutsModal);
-  els.btnCloseShortcuts?.addEventListener('click', () => {
-    if (els.shortcutsModal) els.shortcutsModal.hidden = true;
-  });
+  els.btnCloseShortcuts?.addEventListener('click', () => closeModal(els.shortcutsModal));
   els.shortcutsModal?.addEventListener('click', (e) => {
-    if (e.target === els.shortcutsModal) els.shortcutsModal.hidden = true;
+    if (e.target === els.shortcutsModal) closeModal(els.shortcutsModal);
   });
 
-  els.btnCloseLookup?.addEventListener('click', () => {
-    if (els.lookupModal) els.lookupModal.hidden = true;
-  });
+  els.btnCloseLookup?.addEventListener('click', () => closeModal(els.lookupModal));
   els.lookupModal?.addEventListener('click', (e) => {
-    if (e.target === els.lookupModal) els.lookupModal.hidden = true;
+    if (e.target === els.lookupModal) closeModal(els.lookupModal);
   });
 
   const openAboutModal = () => {
@@ -8899,10 +10672,13 @@ function wireEvents() {
     hideHighlightPopover();
     els.moreMenu.hidden = true;
     els.btnMore?.classList.remove('active');
-    if (els.libraryModal) els.libraryModal.hidden = true;
-    if (els.shortcutsModal) els.shortcutsModal.hidden = true;
-    if (els.lookupModal) els.lookupModal.hidden = true;
-    if (els.aboutModal) els.aboutModal.hidden = false;
+    closeModal(els.libraryModal);
+    closeModal(els.shortcutsModal);
+    closeModal(els.lookupModal);
+    if (els.aboutModal) {
+      els.aboutModal.hidden = false;
+      focusModalOnOpen(els.aboutModal, els.btnCloseAbout);
+    }
   };
   els.btnAboutApp?.addEventListener('click', openAboutModal);
   els.menuAboutCard?.addEventListener('click', openAboutModal);
@@ -8912,19 +10688,45 @@ function wireEvents() {
       openAboutModal();
     }
   });
-  els.btnCloseAbout?.addEventListener('click', () => {
-    if (els.aboutModal) els.aboutModal.hidden = true;
-  });
+  els.btnCloseAbout?.addEventListener('click', () => closeModal(els.aboutModal));
   els.aboutModal?.addEventListener('click', (e) => {
-    if (e.target === els.aboutModal) els.aboutModal.hidden = true;
+    if (e.target === els.aboutModal) closeModal(els.aboutModal);
   });
 
   els.btnOpenTop.addEventListener('click', openLibraryModal);
-  els.btnCloseLibrary.addEventListener('click', () => {
-    els.libraryModal.hidden = true;
-  });
+  els.btnCloseLibrary.addEventListener('click', () => closeModal(els.libraryModal));
   els.libraryModal.addEventListener('click', (e) => {
-    if (e.target === els.libraryModal) els.libraryModal.hidden = true;
+    if (e.target === els.libraryModal) closeModal(els.libraryModal);
+  });
+
+  els.appToastAction?.addEventListener('click', () => {
+    const fn = activeToastAction;
+    hideToast();
+    if (typeof fn === 'function') fn();
+  });
+  els.btnConfirmClose?.addEventListener('click', () => resolveConfirmDialog(false));
+  els.btnConfirmCancel?.addEventListener('click', () => resolveConfirmDialog(false));
+  els.btnConfirmOk?.addEventListener('click', () => resolveConfirmDialog(true));
+  els.confirmModal?.addEventListener('click', (e) => {
+    if (e.target === els.confirmModal) resolveConfirmDialog(false);
+  });
+
+  els.passwordPromptForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    resolvePasswordDialog(els.passwordInput?.value ?? '');
+  });
+  els.btnPasswordClose?.addEventListener('click', () => resolvePasswordDialog(null));
+  els.btnPasswordCancel?.addEventListener('click', () => resolvePasswordDialog(null));
+  els.passwordModal?.addEventListener('click', (e) => {
+    if (e.target === els.passwordModal) resolvePasswordDialog(null);
+  });
+  els.btnTogglePasswordVis?.addEventListener('click', () => {
+    if (!els.passwordInput) return;
+    const showing = els.passwordInput.type === 'text';
+    els.passwordInput.type = showing ? 'password' : 'text';
+    els.btnTogglePasswordVis.textContent = showing ? 'Show' : 'Hide';
+    els.btnTogglePasswordVis.setAttribute('aria-pressed', String(!showing));
+    els.passwordInput.focus();
   });
 
   els.btnFullscreen.addEventListener('click', toggleFullscreen);
@@ -8947,9 +10749,12 @@ function wireEvents() {
     runSearch(els.searchInput.value);
   });
 
-  els.btnDarkRead?.addEventListener('click', () => {
-    setReadDark(!state.readDark, true);
-    if (state.magEnabled) scheduleMagnifierRedraw();
+  els.btnDarkRead?.addEventListener('click', (e) => {
+    const r = els.btnDarkRead.getBoundingClientRect();
+    const ox = r.width > 0 ? r.left + r.width / 2 : e.clientX;
+    const oy = r.height > 0 ? r.top + r.height / 2 : e.clientY;
+    setReadDark(!state.readDark, true, { animateWave: true, originX: ox, originY: oy });
+    els.btnDarkRead.blur();
   });
   els.btnMagnifier?.addEventListener('click', () => {
     setMagnifierEnabled(!state.magEnabled);
@@ -9555,8 +11360,8 @@ function wireEvents() {
       : (getVisibleIndices()[0] ?? 0) + 1;
     let coords = null;
     if (pageEl) {
-      const pr = pageEl.getBoundingClientRect();
-      if (pr.width > 0 && pr.height > 0) {
+      const pr = getPageBoxRect(pageEl);
+      if (pr && pr.width > 0 && pr.height > 0) {
         coords = {
           xPct: clamp(((e.clientX - pr.left) / pr.width) * 100, 3, 97),
           yPct: clamp(((e.clientY - pr.top) / pr.height) * 100, 3, 97),
@@ -9707,10 +11512,10 @@ function wireEvents() {
     // Alt+Click directly drops a 3D Margin Sticky Note wherever you click on any page!
     if (e.altKey && state.pdfDoc && !state.snipActive) {
       const pageEl = e.target.closest('.fb-page');
-      if (pageEl && !e.target.closest('.fb-margin-note-pin, .popover-panel')) {
+      if (pageEl && !e.target.closest('.fb-margin-note-pin, .popover-panel, .annotationLayer a, .annotationLayer .linkAnnotation')) {
         const idx = Number(pageEl.dataset.pageIndex);
-        const pr = pageEl.getBoundingClientRect();
-        if (Number.isFinite(idx) && pr.width > 0 && pr.height > 0) {
+        const pr = getPageBoxRect(pageEl);
+        if (Number.isFinite(idx) && pr && pr.width > 0 && pr.height > 0) {
           e.preventDefault();
           e.stopPropagation();
           openMarginNotePopover({
@@ -9727,11 +11532,12 @@ function wireEvents() {
 
     const sel = window.getSelection();
     const hasSelection = !!(sel && !sel.isCollapsed && sel.toString().trim());
-    const clickedUiChrome = Boolean(e.target.closest('#topBar, #bottomBar, #sideDrawer, #moreMenu, #libraryModal, #aboutModal, #shortcutsModal, #lookupModal'));
+    const clickedUiChrome = Boolean(e.target.closest('#topBar, #bottomBar, #sideDrawer, #moreMenu, #libraryModal, #aboutModal, #shortcutsModal, #lookupModal, #confirmModal, #passwordModal'));
+    const clickedPdfLink = Boolean(e.target.closest('.annotationLayer a, .annotationLayer .linkAnnotation'));
     if (!e.target.closest('#hlPopover') && (!hasSelection || clickedUiChrome)) {
       const wasPanDrag = state.panMoved;
       state.panMoved = false;
-      const pageNode = !wasPanDrag && !state.pageFlip?.pointerMoved
+      const pageNode = !wasPanDrag && !state.pageFlip?.pointerMoved && !clickedPdfLink
         ? e.target.closest('.fb-page')
         : null;
       const hit = pageNode ? findHighlightAtClientPoint(pageNode, e.clientX, e.clientY) : null;
@@ -9951,10 +11757,18 @@ function wireEvents() {
       updateHighlightsUi();
     }
   });
-  els.btnClearPageHighlights?.addEventListener('click', () => {
+  els.btnClearPageHighlights?.addEventListener('click', async () => {
     const hlTargets = new Set(getFilteredSortedHighlights().map((h) => h.id));
     const noteTargets = new Set(getFilteredSortedMarginNotes().map((n) => n.id));
     if (!hlTargets.size && !noteTargets.size) return;
+    const total = hlTargets.size + noteTargets.size;
+    const ok = await requestDestructiveConfirm({
+      title: 'Clear Page Notes & Highlights',
+      message: `Delete ${hlTargets.size} highlight${hlTargets.size === 1 ? '' : 's'} and ${noteTargets.size} sticky note${noteTargets.size === 1 ? '' : 's'} from this page?`,
+      confirmLabel: `Clear (${total})`,
+    });
+    if (!ok) return;
+    pushAnnotationUndoSnapshot(`Cleared ${total} page item${total === 1 ? '' : 's'}`);
     state.highlights = state.highlights.filter((h) => !hlTargets.has(h.id));
     state.marginNotes = state.marginNotes.filter((n) => !noteTargets.has(n.id));
     hideHighlightPopover();
@@ -9967,9 +11781,24 @@ function wireEvents() {
     state.pageFlip?.refreshSnapshots?.();
     updateHighlightsUi();
     schedulePersistState();
+    showToast(`Cleared ${total} item${total === 1 ? '' : 's'} on page`, {
+      durationMs: 5000,
+      actionLabel: 'Undo',
+      onAction: undoLastAnnotationChange,
+    });
   });
-  els.btnClearHighlights.addEventListener('click', () => {
+  els.btnClearHighlights.addEventListener('click', async () => {
     if (!state.highlights.length && !state.marginNotes.length) return;
+    const hlCount = state.highlights.length;
+    const noteCount = state.marginNotes.length;
+    const total = hlCount + noteCount;
+    const ok = await requestDestructiveConfirm({
+      title: 'Clear All Notes & Highlights',
+      message: `Delete all ${hlCount} highlight${hlCount === 1 ? '' : 's'} and ${noteCount} sticky note${noteCount === 1 ? '' : 's'} in "${state.bookTitle || 'this book'}"?`,
+      confirmLabel: `Delete All (${total})`,
+    });
+    if (!ok) return;
+    pushAnnotationUndoSnapshot(`Cleared all ${total} notes & highlights`);
     state.highlights = [];
     state.marginNotes = [];
     hideHighlightPopover();
@@ -9982,6 +11811,11 @@ function wireEvents() {
     state.pageFlip?.refreshSnapshots?.();
     updateHighlightsUi();
     schedulePersistState();
+    showToast(`Cleared all ${total} notes & highlights`, {
+      durationMs: 5500,
+      actionLabel: 'Undo',
+      onAction: undoLastAnnotationChange,
+    });
   });
 
   // Scroll tracking & Preview-grade compositor buffering in Smooth Auto-Scroll mode
@@ -10023,9 +11857,8 @@ function wireEvents() {
       } else if (maxScroll > 0 && sv.scrollTop >= maxScroll - 2) {
         estIdx = state.totalPages - 1;
       } else {
-        const itemStride = Math.round(state.pageH * (state.committedZoom || state.zoom || 1)) + 18;
-        const centerOffset = sv.scrollTop + sv.clientHeight * 0.38 - 54;
-        estIdx = clamp(Math.floor(centerOffset / Math.max(40, itemStride)), 0, state.totalPages - 1);
+        const centerOffset = sv.scrollTop + sv.clientHeight * 0.38;
+        estIdx = clamp(findScrollWrapIndexAtY(centerOffset), 0, state.totalPages - 1);
       }
       if (estIdx !== state.currentIndex) {
         state.currentIndex = estIdx;
@@ -10153,7 +11986,7 @@ function wireEvents() {
     if (shouldKeepBarVisible('footer')) showBar('footer', false);
     else scheduleHideBar('footer', 420);
   });
-  [els.moreMenu, els.thumbnailsStrip, els.libraryModal, els.aboutModal, els.shortcutsModal, els.lookupModal, els.stickyTabPopover]
+  [els.moreMenu, els.thumbnailsStrip, els.libraryModal, els.aboutModal, els.shortcutsModal, els.lookupModal, els.confirmModal, els.passwordModal, els.stickyTabPopover]
     .filter(Boolean)
     .forEach((panel) => overlayObserver.observe(panel, { attributes: true, attributeFilter: ['hidden'] }));
 
@@ -10200,7 +12033,7 @@ function wireEvents() {
   };
   const guardPageFlipPointer = (e) => {
     if ((e.type === 'mousedown' || e.type === 'pointerdown') && e.button !== 0) return;
-    if (e.target?.closest?.('.fb-margin-note-pin, .popover-panel')) {
+    if (e.target?.closest?.('.fb-margin-note-pin, .popover-panel, .annotationLayer a, .linkAnnotation')) {
       return;
     }
     if (e.altKey) {
@@ -10362,7 +12195,7 @@ function wireEvents() {
   els.zoomViewport.addEventListener('mousedown', (e) => {
     if (state.zoom <= 1.01) return;
     if (e.button !== 0) return;
-    if (e.target.closest('#hlPopover') || isClientNearSelectableText(e.target, e.clientX, e.clientY)) return;
+    if (e.target.closest('#hlPopover, .annotationLayer a, .linkAnnotation') || isClientNearSelectableText(e.target, e.clientX, e.clientY)) return;
     state.isPanning = true;
     state.panMoved = false;
     panDownPos = { x: e.clientX, y: e.clientY };
@@ -10600,7 +12433,47 @@ function wireEvents() {
       return;
     }
 
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+      if (!editing && (!els.confirmModal || els.confirmModal.hidden) && els.libraryModal.hidden && state.annotationUndoStack.length > 0) {
+        e.preventDefault();
+        undoLastAnnotationChange();
+        return;
+      }
+    }
+
+    if (e.key === 'Tab') {
+      const topModal = getVisibleTopModal();
+      if (topModal) {
+        const focusables = getModalFocusableElements(topModal);
+        if (!focusables.length) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || !topModal.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !topModal.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+    }
+
     if (e.key === 'Escape') {
+      if (els.passwordModal && !els.passwordModal.hidden) {
+        resolvePasswordDialog(null);
+        return;
+      }
+      if (els.confirmModal && !els.confirmModal.hidden) {
+        resolveConfirmDialog(false);
+        return;
+      }
       if (activeEl === els.pageInput) return; // handled by pageInput's own Escape handler
       if (editing) activeEl.blur?.();
       if (state.snipActive) setSnipToolActive(false);
@@ -10611,11 +12484,19 @@ function wireEvents() {
       else if (!els.moreMenu.hidden) {
         els.moreMenu.hidden = true;
         els.btnMore.classList.remove('active');
-      } else if (els.lookupModal && !els.lookupModal.hidden) els.lookupModal.hidden = true;
-      else if (els.shortcutsModal && !els.shortcutsModal.hidden) els.shortcutsModal.hidden = true;
-      else if (els.aboutModal && !els.aboutModal.hidden) els.aboutModal.hidden = true;
-      else if (!els.libraryModal.hidden) els.libraryModal.hidden = true;
-      else if (!els.sideDrawer.hidden) {
+      } else if (els.lookupModal && !els.lookupModal.hidden) {
+        els.lookupModal.hidden = true;
+        restoreFocusAfterModalClose(els.lookupModal);
+      } else if (els.shortcutsModal && !els.shortcutsModal.hidden) {
+        els.shortcutsModal.hidden = true;
+        restoreFocusAfterModalClose(els.shortcutsModal);
+      } else if (els.aboutModal && !els.aboutModal.hidden) {
+        els.aboutModal.hidden = true;
+        restoreFocusAfterModalClose(els.aboutModal);
+      } else if (!els.libraryModal.hidden) {
+        els.libraryModal.hidden = true;
+        restoreFocusAfterModalClose(els.libraryModal);
+      } else if (!els.sideDrawer.hidden) {
         els.sideDrawer.hidden = true;
         els.btnHighlightsTop?.classList.remove('active');
       } else if (!els.thumbnailsStrip.hidden) {
@@ -10628,6 +12509,12 @@ function wireEvents() {
     }
 
     if (editing) return;
+
+    const systemModalBlocking = Boolean(
+      (els.confirmModal && !els.confirmModal.hidden) ||
+      (els.passwordModal && !els.passwordModal.hidden)
+    );
+    if (systemModalBlocking) return;
 
     const hasMod = e.metaKey || e.ctrlKey || e.altKey;
     if (e.key === 'ArrowLeft' && e.altKey && !e.metaKey && !e.ctrlKey) {
@@ -10715,7 +12602,8 @@ function wireEvents() {
         break;
       case 'd':
       case 'D':
-        setReadDark(!state.readDark, true);
+        if (e.repeat) break;
+        setReadDark(!state.readDark, true, { animateWave: true });
         showBar('header', true, 1400);
         break;
       case 'h':
@@ -10746,6 +12634,17 @@ function wireEvents() {
       case 's':
       case 'S':
         toggleSnipTool();
+        break;
+      case 'g':
+      case 'G':
+        if (e.repeat) break;
+        setPaperGrain(!state.paperGrain);
+        showToast(
+          state.paperGrain
+            ? `Paper fiber on (${state.paperGrainStyle} · ${state.paperGrainStrength}%${state.readDark ? ', visible in light mode' : ''})`
+            : 'Paper fiber off',
+          { duration: 1500 },
+        );
         break;
       case 'p':
       case 'P':
@@ -10803,7 +12702,7 @@ function wireEvents() {
     }, 180);
   });
   window.addEventListener('pagehide', () => {
-    flushPersistState({ keepalive: true });
+    flushPersistState({ keepalive: true, useBeacon: true });
   });
 }
 
@@ -10812,11 +12711,13 @@ async function init() {
   wireEvents();
   const lib = await fetchLibrary();
   const qs = new URLSearchParams(window.location.search);
-  const requestedBookId = qs.get('book') || lib?.activeBookId;
+  const requestedBookId = qs.get('book') || (qs.get('library') === '1' ? null : lib?.activeBookId);
   const hashPage = parseHashPage();
 
   if (requestedBookId) {
     await openBookById(requestedBookId, hashPage);
+  } else if (qs.get('library') === '1') {
+    window.__flipbookOpenLibrary?.();
   }
 }
 
